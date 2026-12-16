@@ -1,0 +1,19 @@
+{
+  "name": "Valkyrie.UI",
+  "rootNamespace": "Valkyrie.UI",
+  "references": [
+    "Valkyrie.Simulation",
+    "Valkyrie.UnityBridge",
+    "Unity.InputSystem",
+    "UnityEngine.UI"
+  ],
+  "includePlatforms": [],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}

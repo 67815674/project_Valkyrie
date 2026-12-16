@@ -1,0 +1,47 @@
+# Unity generated folders (inside ValkyrieUnity/)
+ValkyrieUnity/[Ll]ibrary/
+ValkyrieUnity/[Tt]emp/
+ValkyrieUnity/[Oo]bj/
+ValkyrieUnity/[Bb]uild/
+ValkyrieUnity/[Bb]uilds/
+ValkyrieUnity/[Ll]ogs/
+ValkyrieUnity/[Uu]ser[Ss]ettings/
+ValkyrieUnity/[Mm]emoryCaptures/
+ValkyrieUnity/[Rr]ecordings/
+ValkyrieUnity/Assets/AssetStoreTools*
+ValkyrieUnity/Assets/AddressableAssetsData/*/*.bin*
+ValkyrieUnity/Assets/StreamingAssets/aa.meta
+ValkyrieUnity/Assets/StreamingAssets/aa/*
+
+# IDE / C# project files
+.vs/
+.vscode/
+.idea/
+*.csproj
+*.unityproj
+*.sln
+*.slnx
+*.suo
+*.tmp
+*.user
+*.userprefs
+*.pidb
+*.booproj
+*.svd
+*.pdb
+*.mdb
+*.opendb
+*.VC.db
+*.pidb.meta
+*.pdb.meta
+*.mdb.meta
+
+# Crash & temp logs
+sysinfo.txt
+*.stackdump
+*.log
+TestResults*.xml
+
+# OS files
+.DS_Store
+Thumbs.db

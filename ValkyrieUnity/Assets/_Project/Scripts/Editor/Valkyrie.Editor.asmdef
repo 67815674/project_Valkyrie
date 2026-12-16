@@ -1,0 +1,20 @@
+{
+  "name": "Valkyrie.Editor",
+  "rootNamespace": "Valkyrie.Editor",
+  "references": [
+    "Valkyrie.Simulation",
+    "Valkyrie.UnityBridge",
+    "Valkyrie.UI"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
+  "excludePlatforms": [],
+  "allowUnsafeCode": false,
+  "overrideReferences": false,
+  "precompiledReferences": [],
+  "autoReferenced": true,
+  "defineConstraints": [],
+  "versionDefines": [],
+  "noEngineReferences": false
+}
