@@ -25,7 +25,9 @@ namespace Valkyrie.UnityBridge.Debug
         }
 
         private readonly List<BeamEffect> _beams = new List<BeamEffect>(48);
-        private readonly List<LineRenderer> _tacticalLinePool = new List<LineRenderer>(16);
+        private readonly List<LineRenderer> _tacticalLinePool = new List<LineRenderer>(24);
+        private LineRenderer _cardPreviewRing;
+        private LineRenderer _ambushZoneRing;
         private Material _lineMat;
 
         private void Awake()
@@ -120,6 +122,64 @@ namespace Valkyrie.UnityBridge.Debug
             slot.Remaining = 0.42f;
         }
 
+        public void SpawnRingBurst(Vector3 center, float radius, Color color, float duration = 0.55f)
+        {
+            const int segments = 24;
+            var slot = RentLine(segments + 1);
+            slot.Line.gameObject.SetActive(true);
+            for (int i = 0; i <= segments; i++)
+            {
+                float ang = (i / (float)segments) * Mathf.PI * 2f;
+                slot.Line.SetPosition(i, center + new Vector3(Mathf.Cos(ang) * radius, 0.35f, Mathf.Sin(ang) * radius));
+            }
+            slot.Line.startWidth = 0.42f;
+            slot.Line.endWidth = 0.42f;
+            slot.Line.startColor = color;
+            slot.Line.endColor = color;
+            slot.Duration = duration;
+            slot.Remaining = duration;
+        }
+
+        public void RenderCardPreview(bool active, Vector3 center, float radius, Color color)
+        {
+            if (_cardPreviewRing == null)
+            {
+                _cardPreviewRing = CreateLoopLine("CardAimPreviewRing", 28);
+            }
+            if (_cardPreviewRing.gameObject.activeSelf != active)
+            {
+                _cardPreviewRing.gameObject.SetActive(active);
+            }
+            if (!active) return;
+
+            UpdateCircleLine(_cardPreviewRing, center + Vector3.up * 0.25f, Mathf.Max(1.2f, radius), color, 0.32f, 28);
+        }
+
+        private LineRenderer CreateLoopLine(string name, int segments)
+        {
+            if (_lineMat == null) _lineMat = GreyboxMaterialUtil.CreateLineMaterial();
+            var go = new GameObject(name);
+            go.transform.SetParent(transform, false);
+            var lr = go.AddComponent<LineRenderer>();
+            lr.sharedMaterial = _lineMat;
+            lr.positionCount = segments + 1;
+            go.SetActive(false);
+            return lr;
+        }
+
+        private static void UpdateCircleLine(LineRenderer lr, Vector3 center, float radius, Color color, float width, int segments)
+        {
+            for (int i = 0; i <= segments; i++)
+            {
+                float ang = (i / (float)segments) * Mathf.PI * 2f;
+                lr.SetPosition(i, center + new Vector3(Mathf.Cos(ang) * radius, 0f, Mathf.Sin(ang) * radius));
+            }
+            lr.startWidth = width;
+            lr.endWidth = width;
+            lr.startColor = color;
+            lr.endColor = color;
+        }
+
         public void TickAndRenderTacticalLines(SimWorld world, TeamSide playerTeam, float dt)
         {
             for (int i = 0; i < _beams.Count; i++)
@@ -163,7 +223,7 @@ namespace Valkyrie.UnityBridge.Debug
                         new Color(0.28f, 0.76f, 1.0f, 0.55f), 0.12f);
                 }
 
-                // 3. SyncBurst / AmbushPocket focus-fire lock lines
+                // 3. SyncBurst / AmbushPocket / Playbook focus-fire lock lines
                 if (syncTarget != null && syncTarget.IsAlive && !u.IsOperatingIndependently)
                 {
                     Color lockCol = cmd.Synergy == SynergyPolicy.SyncBurst
@@ -171,7 +231,46 @@ namespace Valkyrie.UnityBridge.Debug
                         : new Color(1.0f, 0.68f, 0.14f, 0.85f);
                     DrawTacticalLine(ref used, u.Position.ToUnity() + Vector3.up * 0.4f,
                         syncTarget.Position.ToUnity() + Vector3.up * 0.9f,
-                        lockCol, 0.14f);
+                        lockCol, 0.16f);
+                }
+
+                // 4. Man-marking tether line (D-006)
+                int markedId = cmd.GetMarkingTarget(u.SquadIndex);
+                if (markedId >= 0)
+                {
+                    var marked = world.GetUnit(markedId);
+                    if (marked != null && marked.IsAlive && SimVec3.FlatDistance(u.Position, marked.Position) <= 36f)
+                    {
+                        DrawTacticalLine(ref used, u.Position.ToUnity() + Vector3.up * 0.3f,
+                            marked.Position.ToUnity() + Vector3.up * 0.3f,
+                            new Color(0.95f, 0.36f, 0.92f, 0.48f), 0.10f);
+                    }
+                }
+            }
+
+            // 5. Ambush Kill Zone floor ring during LureAndAmbush Setup/Pull/Spring (D-006)
+            if (_ambushZoneRing == null)
+            {
+                _ambushZoneRing = CreateLoopLine("AmbushKillZoneRing", 28);
+            }
+            bool showAmbush = cmd.MainTactic == Valkyrie.Simulation.Units.MainTactic.LureAndAmbush
+                && (cmd.ActivePlaybookPhase == 1 || cmd.ActivePlaybookPhase == 2 || cmd.ActivePlaybookPhase == 3)
+                && cmd.PlaybookKillZoneNodeId >= 0;
+            if (_ambushZoneRing.gameObject.activeSelf != showAmbush)
+            {
+                _ambushZoneRing.gameObject.SetActive(showAmbush);
+            }
+            if (showAmbush)
+            {
+                var killNode = world.Graph.GetNode(cmd.PlaybookKillZoneNodeId);
+                if (killNode != null)
+                {
+                    bool isSpring = cmd.ActivePlaybookPhase == 3;
+                    Color zoneCol = isSpring
+                        ? new Color(1.0f, 0.22f, 0.16f, 0.85f)
+                        : new Color(1.0f, 0.72f, 0.16f, 0.48f);
+                    UpdateCircleLine(_ambushZoneRing, killNode.Position.ToUnity() + Vector3.up * 0.16f,
+                        isSpring ? 12.5f : 11.0f, zoneCol, isSpring ? 0.36f : 0.20f, 28);
                 }
             }
 

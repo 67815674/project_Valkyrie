@@ -48,16 +48,78 @@ namespace Valkyrie.Simulation.Core
         public float SynergyWindowInternalCooldown = 12f;
         public float UnitStanceSwitchCooldown = 7f;
 
-        // Airdrop rules (GDD §3.2)
-        public float FirstAirdropTime = 24f;
-        public float AirdropInterval = 44f;
-        public float AirdropWarningDuration = 10f;
+        // Airdrop rules (GDD §3.2 & D-006: spawns tactical cards or team buffs)
+        public float FirstAirdropTime = 18f;
+        public float AirdropInterval = 36f;
+        public float AirdropWarningDuration = 8f;
         public float AirdropExpireDuration = 28f;
+        public float AirdropCardChance = 0.65f;      // Remaining probability triggers instant team buff
         public float AirdropBatteryEnergyRestore = 45f;
         public float AirdropOverdriveDuration = 6f;
         public float AirdropEmpEnergyDrain = 20f;
         public float AirdropEmpSilenceDuration = 3.5f;
         public float AirdropDroneDuration = 12f;
+
+        // Tactical Card & Team Buff rules (D-006)
+        public int MaxCardHandSize = 4;
+        public int MinStarterCards = 1;
+        public int MaxStarterCards = 2;
+        public float CardBarrierHp = 70f;
+        public float CardBarrierDuration = 12f;
+        public float CardEmpRadius = 13.5f;
+        public float CardEmpEnergyDrain = 18f;
+        public float CardEmpSilenceDuration = 3.5f;
+        public float CardEmpArmorBreakDuration = 4.0f;
+        public float CardSmokeDuration = 7.0f;
+        public float CardBatteryEnergyRestore = 40f;
+        public float CardBatteryShield = 18f;
+        public float CardBatteryEmotionBonus = 20f;
+        public float CardOverflowEnergyBonus = 12f;
+        public float CardOverflowEmotionBonus = 18f;
+        public float TeamOverloadDuration = 8.0f;
+        public float TeamOverloadDamageMultiplier = 1.18f;
+        public float TeamOverloadSkillCostMultiplier = 0.40f;
+        public float TeamHasteDuration = 10.0f;
+        public float TeamHasteSpeedMultiplier = 1.24f;
+        public float TeamHasteEmotionGainMultiplier = 1.45f;
+
+        // Emotion gauge & single-button Inspire rules (D-006)
+        public float MaxEmotion = 100f;
+        public float EmotionCombatGainPerSec = 3.8f;
+        public float EmotionHitDealtGain = 1.3f;
+        public float EmotionDamageTakenPer10 = 1.2f;
+        public float EmotionSkillCastGain = 2.5f;
+        public float EmotionEjectionBonus = 12f;
+        public float EmotionAirdropBonus = 10f;
+        public float EmotionStagnantGraceSeconds = 3.5f;
+        public float EmotionDecayPerSec = 3.2f;
+        public float InspireDurationSeconds = 5.5f;
+        public float InspireDamageMultiplier = 1.24f;
+        public float InspireSpeedMultiplier = 1.22f;
+        public float InspireAttackIntervalMultiplier = 0.84f;
+        public float InspireSkillEnergyCostMultiplier = 0.35f;
+        public float InspireCautionOffset = -10f;
+        public float InspireTankShield = 26f;
+        public float InspireEmergencyShield = 20f;
+        public float InspireCommanderShield = 14f;
+        public float InspireDpsOverdriveSeconds = 2.2f;
+        public float ShieldDefaultDuration = 5.0f;
+
+        // Crossfire / Outnumber & Playbook Director rules (D-006)
+        public float Crossfire2DamageMultiplier = 1.16f;
+        public float Crossfire2EvasionScale = 0.72f;
+        public float Crossfire3DamageMultiplier = 1.32f;
+        public float Crossfire3EvasionScale = 0.50f;
+        public float AmbushExposedDuration = 4.5f;
+        public float AmbushExposedDamageMultiplier = 1.25f;
+        public float AmbushSetupTimeout = 10.0f;
+        public float AmbushPullTimeout = 10.0f;
+        public float AmbushSpringDuration = 5.5f;
+        public float AmbushCooldown = 8.0f;
+        public float AmbushFallbackPushDuration = 6.0f;
+        public float AmbushBaitRetreatEnergyPct = 45f;
+        public float FocusKillWindowDuration = 4.5f;
+        public float FocusKillCooldown = 7.5f;
 
         // Spatial combat formula & AI hysteresis (GDD §6.1 - §6.2, D-004 & D-005)
         public float GlobalDamageScale = 1.0f;

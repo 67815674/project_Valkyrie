@@ -28,7 +28,15 @@ namespace Valkyrie.Simulation.Core
         MatchEnded = 14,
         ReasonBubble = 15,
         MeleeSlash = 16,
-        UnitDodged = 17
+        UnitDodged = 17,
+        EmotionReady = 18,
+        UnitInspired = 19,
+        CardDealt = 20,
+        CardPlayed = 21,
+        TeamBuffApplied = 22,
+        PlaybookPhaseChanged = 23,
+        SmokeDeployed = 24,
+        CrossfireTriggered = 25
     }
 
     public struct SimEvent

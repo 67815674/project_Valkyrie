@@ -22,6 +22,7 @@ namespace Valkyrie.UnityBridge.Bootstrap
         public TeamSide PlayerTeam = TeamSide.Attacker;
         public int MatchSeed = 20261215;
         public bool EnableOpponentCoachAI = true;
+        public bool ShowPreMatchBoard = true;
 
         [Header("GDD §8.2 & D-004 MVP Tuning Overrides")]
         [Range(0.4f, 2.0f)] public float GlobalDamageScale = 1.0f;
@@ -39,8 +40,33 @@ namespace Valkyrie.UnityBridge.Bootstrap
         public IReadOnlyList<string> RecentEventLog => _recentFeed;
 
         public bool IsPaused { get; private set; }
+        public bool IsPreMatchOpen { get; private set; }
+        public bool IsTacticalPauseOpen { get; private set; }
         public float SimSpeedScale { get; private set; } = 1.0f;
         private float _speedBeforePause = 1.0f;
+
+        // D-006: Card aiming & drag-to-cast state
+        public int SelectedCardInstanceId { get; private set; } = -1;
+        public TacticalCardType SelectedCardType { get; private set; } = TacticalCardType.None;
+        public bool IsAimingCard => SelectedCardInstanceId >= 0;
+        public string CardAimHint { get; private set; } = string.Empty;
+        private bool _hasValidAimPreview;
+        private Vector3 _aimPreviewPos;
+        private float _aimPreviewRadius;
+        private Color _aimPreviewColor = Color.white;
+        private int _aimHoveredBarrierId = -1;
+        private int _aimHoveredUnitId = -1;
+        private int _aimHoveredNodeId = -1;
+
+        public float EffectiveSimSpeedScale
+        {
+            get
+            {
+                if (IsPreMatchOpen || IsPaused || IsTacticalPauseOpen) return 0f;
+                if (IsAimingCard) return Mathf.Min(SimSpeedScale, 0.40f);
+                return SimSpeedScale;
+            }
+        }
 
         private readonly Dictionary<int, UnitActorView> _unitViews = new Dictionary<int, UnitActorView>();
         private readonly List<SimEvent> _eventScratch = new List<SimEvent>(64);
@@ -51,7 +77,7 @@ namespace Valkyrie.UnityBridge.Bootstrap
         private void Start()
         {
             EnsureSceneEnvironment();
-            StartNewMatch(MatchSeed);
+            StartNewMatch(MatchSeed, openPreMatch: ShowPreMatchBoard);
         }
 
         private void EnsureSceneEnvironment()
@@ -100,12 +126,15 @@ namespace Valkyrie.UnityBridge.Bootstrap
             ObCamera.Bind(this, cam);
         }
 
-        public void StartNewMatch(int seed)
+        public void StartNewMatch(int seed, UnitSpec[] playerSquad = null, bool openPreMatch = false)
         {
             MatchSeed = seed;
             _accumulator = 0f;
             _recentFeed.Clear();
-            IsPaused = false;
+            CancelCardSelection();
+            IsTacticalPauseOpen = false;
+            IsPreMatchOpen = openPreMatch || (ShowPreMatchBoard && playerSquad == null && !IsPreMatchOpen && World == null);
+            IsPaused = IsPreMatchOpen;
             SimSpeedScale = 1.0f;
 
             var cfg = new SimBalanceConfig
@@ -119,13 +148,103 @@ namespace Valkyrie.UnityBridge.Bootstrap
                 AttackerStartingTickets = AttackerStartingTickets
             };
 
-            World = new SimWorld(cfg, seed: seed);
+            UnitSpec[] atkSpecs = PlayerTeam == TeamSide.Attacker
+                ? (playerSquad ?? PrototypeRosterFactory.DefaultAttackerSquad())
+                : PrototypeRosterFactory.DefaultAttackerSquad();
+            UnitSpec[] defSpecs = PlayerTeam == TeamSide.Defender
+                ? (playerSquad ?? PrototypeRosterFactory.DefaultDefenderSquad())
+                : PrototypeRosterFactory.DefaultDefenderSquad();
+
+            World = new SimWorld(cfg, attackerSquad: atkSpecs, defenderSquad: defSpecs, seed: seed);
             World.EnableDefenderCoachAI = PlayerTeam == TeamSide.Attacker && EnableOpponentCoachAI;
             World.EnableAttackerCoachAI = PlayerTeam == TeamSide.Defender && EnableOpponentCoachAI;
 
             Arena.BuildFromGraph(World.Graph);
             RebuildUnitViews();
-            PushFeed("对局开始！点击 3D 据点或底部战术面板下达指令。");
+
+            if (!IsPreMatchOpen)
+            {
+                // Default starter cards when bypassing pre-match board
+                World.DealStarterCards(PlayerTeam, new[] { TacticalCardType.EmergencyBarrier, TacticalCardType.EmpGrenade });
+                TeamSide enemyTeam = PlayerTeam == TeamSide.Attacker ? TeamSide.Defender : TeamSide.Attacker;
+                World.DealStarterCards(enemyTeam, new[] { TacticalCardType.EnergyBattery });
+                ProcessSimEvents();
+                PushFeed("对局开始！满情绪点击/[1-5] 激励，点击/拖拽卡牌投放，Space 战术暂停。");
+            }
+        }
+
+        public void PreviewPreMatch(TeamSide team, UnitSpec[] playerSquad)
+        {
+            PlayerTeam = team;
+            StartNewMatch(MatchSeed, playerSquad, openPreMatch: true);
+        }
+
+        public void ConfirmPreMatchAndStart(
+            TeamSide playerTeam,
+            UnitSpec[] playerSquad,
+            MainTactic mainTactic,
+            FormationPreset formation,
+            GroupRole groupARole,
+            GroupRole groupBRole,
+            int priorityEnemySquadIndex,
+            int[] markingEnemySquadIndices,
+            FormationRow[] rows,
+            int[] groups,
+            List<TacticalCardType> starterCards)
+        {
+            PlayerTeam = playerTeam;
+            IsPreMatchOpen = false;
+            StartNewMatch(MatchSeed, playerSquad, openPreMatch: false);
+
+            TeamSide enemyTeam = PlayerTeam == TeamSide.Attacker ? TeamSide.Defender : TeamSide.Attacker;
+            int priorityUnitId = ResolveEnemyUnitIdBySquadIndex(enemyTeam, priorityEnemySquadIndex);
+            int[] markingUnitIds = new int[5] { -1, -1, -1, -1, -1 };
+            if (markingEnemySquadIndices != null)
+            {
+                for (int i = 0; i < Mathf.Min(5, markingEnemySquadIndices.Length); i++)
+                {
+                    markingUnitIds[i] = ResolveEnemyUnitIdBySquadIndex(enemyTeam, markingEnemySquadIndices[i]);
+                }
+            }
+
+            World.ApplyTeamTacticalConfig(PlayerTeam, mainTactic, formation, groupARole, groupBRole, priorityUnitId, markingUnitIds, rows, groups);
+
+            if (starterCards != null && starterCards.Count > 0)
+            {
+                World.DealStarterCards(PlayerTeam, starterCards);
+            }
+
+            // Give AI coach 1 tactical card to start as well
+            TacticalCardType aiCard = TacticalCardCatalog.RollRandomCard(World.Rng);
+            World.DealStarterCards(enemyTeam, new[] { aiCard });
+
+            IsPreMatchOpen = false;
+            IsPaused = false;
+            IsTacticalPauseOpen = false;
+            ProcessSimEvents();
+            PushFeed("战术部署完成！对局开始！");
+        }
+
+        public int ResolveEnemyUnitIdBySquadIndex(TeamSide enemyTeam, int squadIndex)
+        {
+            if (World == null || squadIndex < 0) return -1;
+            for (int i = 0; i < World.Units.Count; i++)
+            {
+                var u = World.Units[i];
+                if (u.Team == enemyTeam && u.SquadIndex == squadIndex) return u.UnitId;
+            }
+            return -1;
+        }
+
+        public int FindSquadIndexByUnitId(TeamSide team, int unitId)
+        {
+            if (World == null || unitId < 0) return -1;
+            for (int i = 0; i < World.Units.Count; i++)
+            {
+                var u = World.Units[i];
+                if (u.Team == team && u.UnitId == unitId) return u.SquadIndex;
+            }
+            return -1;
         }
 
         private void RebuildUnitViews()
@@ -160,7 +279,7 @@ namespace Valkyrie.UnityBridge.Bootstrap
             World.Config.FullPushDurationSeconds = FullPushDurationSec;
             World.Config.DeploymentSlotRegenPerSec = 1f / Mathf.Max(2f, DeploymentSlotRegenSec);
 
-            float effectiveScale = IsPaused ? 0f : SimSpeedScale;
+            float effectiveScale = EffectiveSimSpeedScale;
             float scaledDt = Mathf.Min(Time.unscaledDeltaTime, 0.1f) * effectiveScale;
             _accumulator += scaledDt;
 
@@ -175,16 +294,20 @@ namespace Valkyrie.UnityBridge.Bootstrap
 
             // Sync visual actors, arena state & AR tactical guide lines
             Camera cam = Camera.main;
+            var playerCmd = PlayerCommands;
+            int priorityId = playerCmd != null ? playerCmd.PriorityTargetUnitId : -1;
             for (int i = 0; i < World.Units.Count; i++)
             {
                 var u = World.Units[i];
                 if (_unitViews.TryGetValue(u.UnitId, out var view))
                 {
-                    view.Sync(u, cam, scaledDt);
+                    view.Sync(u, cam, scaledDt, isPriorityTarget: u.Team != PlayerTeam && u.UnitId == priorityId);
                 }
             }
 
-            Arena.SyncVisuals(World);
+            bool highlightBarriers = IsAimingCard && SelectedCardType == TacticalCardType.EmergencyBarrier;
+            Arena.SyncVisuals(World, highlightOpenBarriers: highlightBarriers, hoveredBarrierId: _aimHoveredBarrierId);
+            _vfxView.RenderCardPreview(IsAimingCard && _hasValidAimPreview, _aimPreviewPos, _aimPreviewRadius, _aimPreviewColor);
             _vfxView.TickAndRenderTacticalLines(World, PlayerTeam, Time.unscaledDeltaTime);
         }
 
@@ -253,6 +376,42 @@ namespace Valkyrie.UnityBridge.Bootstrap
                         break;
                     }
 
+                    case SimEventType.UnitInspired:
+                    {
+                        if (_unitViews.TryGetValue(e.SourceUnitId, out var insView))
+                        {
+                            insView.TriggerInspireFlash();
+                        }
+                        _vfxView.SpawnRingBurst(e.ToPos.ToUnity(), 4.5f, new Color(1.0f, 0.92f, 0.25f, 1.0f), 0.7f);
+                        PushFeed(e.Message);
+                        break;
+                    }
+
+                    case SimEventType.CardPlayed:
+                    {
+                        var cType = (TacticalCardType)e.NodeOrSlotId;
+                        var spec = TacticalCardCatalog.Get(cType);
+                        float rad = spec != null ? spec.PreviewRadius : 5f;
+                        Color col = spec != null ? new Color(spec.ColorR, spec.ColorG, spec.ColorB, 0.95f) : Color.white;
+                        _vfxView.SpawnRingBurst(e.ToPos.ToUnity(), rad, col, 0.75f);
+                        PushFeed(e.Message);
+                        break;
+                    }
+
+                    case SimEventType.PlaybookPhaseChanged:
+                    {
+                        if (!string.IsNullOrEmpty(e.Message) && e.Message.StartsWith("★"))
+                        {
+                            _vfxView.SpawnRingBurst(e.ToPos.ToUnity(), 12f, new Color(1.0f, 0.28f, 0.16f, 0.95f), 0.8f);
+                        }
+                        PushFeed(e.Message);
+                        break;
+                    }
+
+                    case SimEventType.EmotionReady:
+                    case SimEventType.CardDealt:
+                    case SimEventType.TeamBuffApplied:
+                    case SimEventType.SmokeDeployed:
                     case SimEventType.BarrierSpawned:
                     case SimEventType.BarrierDestroyed:
                     case SimEventType.AirdropWarned:
@@ -265,6 +424,9 @@ namespace Valkyrie.UnityBridge.Bootstrap
                     case SimEventType.UnitEjected:
                     case SimEventType.MatchEnded:
                         PushFeed(e.Message);
+                        break;
+
+                    case SimEventType.CrossfireTriggered:
                         break;
                 }
             }
@@ -371,17 +533,271 @@ namespace Valkyrie.UnityBridge.Bootstrap
             return null;
         }
 
+        public UnitState GetUnitByTeamAndSquadIndex(TeamSide team, int squadIndex)
+        {
+            if (World == null) return null;
+            for (int i = 0; i < World.Units.Count; i++)
+            {
+                var u = World.Units[i];
+                if (u.Team == team && u.SquadIndex == squadIndex) return u;
+            }
+            return null;
+        }
+
+        public bool InspirePlayerUnit(int squadIndex)
+        {
+            if (World == null || IsPreMatchOpen) return false;
+            var u = GetPlayerUnitBySquadIndex(squadIndex);
+            if (u == null) return false;
+            bool ok = World.TryInspireUnit(PlayerTeam, u.UnitId);
+            if (ok)
+            {
+                ProcessSimEvents();
+            }
+            return ok;
+        }
+
+        public void SelectCard(int instanceId)
+        {
+            if (World == null || IsPreMatchOpen || IsTacticalPauseOpen) return;
+            var cmd = PlayerCommands;
+            for (int i = 0; i < cmd.CardHand.Count; i++)
+            {
+                if (cmd.CardHand[i].InstanceId == instanceId)
+                {
+                    if (SelectedCardInstanceId == instanceId)
+                    {
+                        CancelCardSelection();
+                        return;
+                    }
+                    SelectedCardInstanceId = instanceId;
+                    SelectedCardType = cmd.CardHand[i].Type;
+                    var spec = TacticalCardCatalog.Get(SelectedCardType);
+                    _aimPreviewRadius = spec != null ? spec.PreviewRadius : 5f;
+                    _aimPreviewColor = spec != null ? new Color(spec.ColorR, spec.ColorG, spec.ColorB, 0.95f) : Color.white;
+                    CardAimHint = spec != null
+                        ? $"瞄准【{spec.Name}】({spec.ShortTag})：点击 3D 战场释放 · 右键/Esc 取消"
+                        : string.Empty;
+                    _hasValidAimPreview = false;
+                    return;
+                }
+            }
+        }
+
+        public void CancelCardSelection()
+        {
+            SelectedCardInstanceId = -1;
+            SelectedCardType = TacticalCardType.None;
+            CardAimHint = string.Empty;
+            _hasValidAimPreview = false;
+            _aimHoveredBarrierId = -1;
+            _aimHoveredUnitId = -1;
+            _aimHoveredNodeId = -1;
+            if (_vfxView != null) _vfxView.RenderCardPreview(false, Vector3.zero, 1f, Color.white);
+        }
+
+        public void UpdateCardAimHover(Vector2 screenPos, bool pointerOverUi)
+        {
+            if (!IsAimingCard || World == null || pointerOverUi)
+            {
+                _hasValidAimPreview = false;
+                return;
+            }
+            Camera cam = Camera.main;
+            if (cam == null) return;
+
+            Ray ray = cam.ScreenPointToRay(screenPos);
+            _aimHoveredBarrierId = -1;
+            _aimHoveredUnitId = -1;
+            _aimHoveredNodeId = -1;
+
+            // Check direct unit hit for friendly-unit cards
+            if (SelectedCardType == TacticalCardType.EnergyBattery)
+            {
+                if (Physics.Raycast(ray, out RaycastHit unitHit, 260f))
+                {
+                    var uv = unitHit.collider.GetComponentInParent<UnitActorView>();
+                    if (uv != null && uv.Team == PlayerTeam)
+                    {
+                        var u = World.GetUnit(uv.UnitId);
+                        if (u != null && u.IsAlive)
+                        {
+                            _aimHoveredUnitId = u.UnitId;
+                            _aimPreviewPos = u.Position.ToUnity();
+                            _hasValidAimPreview = true;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            // Ground plane / collider hit
+            Vector3 worldPoint;
+            if (Physics.Raycast(ray, out RaycastHit hit, 260f))
+            {
+                worldPoint = hit.point;
+            }
+            else
+            {
+                var plane = new Plane(Vector3.up, Vector3.zero);
+                if (!plane.Raycast(ray, out float enter))
+                {
+                    _hasValidAimPreview = false;
+                    return;
+                }
+                worldPoint = ray.GetPoint(enter);
+            }
+
+            var simPos = worldPoint.ToSim();
+            if (SelectedCardType == TacticalCardType.EmergencyBarrier)
+            {
+                var barrier = World.Graph.FindNearestAvailableBarrier(simPos);
+                if (barrier != null)
+                {
+                    _aimHoveredBarrierId = barrier.BarrierId;
+                    _aimPreviewPos = barrier.Center.ToUnity();
+                    _aimPreviewRadius = barrier.Width * 0.52f;
+                    _hasValidAimPreview = true;
+                }
+                else
+                {
+                    _hasValidAimPreview = false;
+                }
+            }
+            else if (SelectedCardType == TacticalCardType.SmokeScreen)
+            {
+                var node = World.Graph.FindClosestNode(simPos);
+                if (node != null)
+                {
+                    _aimHoveredNodeId = node.NodeId;
+                    _aimPreviewPos = node.Position.ToUnity();
+                    _aimPreviewRadius = node.Radius * 1.05f;
+                    _hasValidAimPreview = true;
+                }
+                else
+                {
+                    _hasValidAimPreview = false;
+                }
+            }
+            else if (SelectedCardType == TacticalCardType.EnergyBattery)
+            {
+                // Snap preview to nearest alive friendly unit
+                UnitState best = null;
+                float bestDist = float.PositiveInfinity;
+                for (int i = 0; i < World.Units.Count; i++)
+                {
+                    var u = World.Units[i];
+                    if (!u.IsAlive || u.Team != PlayerTeam) continue;
+                    float d = SimVec3.FlatDistance(u.Position, simPos);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        best = u;
+                    }
+                }
+                if (best != null)
+                {
+                    _aimHoveredUnitId = best.UnitId;
+                    _aimPreviewPos = best.Position.ToUnity();
+                    _hasValidAimPreview = true;
+                }
+            }
+            else
+            {
+                _aimPreviewPos = worldPoint;
+                _hasValidAimPreview = true;
+            }
+        }
+
+        public bool TryPlaySelectedCardOnUnit(int unitId)
+        {
+            if (!IsAimingCard || World == null) return false;
+            var u = World.GetUnit(unitId);
+            if (u == null || !u.IsAlive) return false;
+            bool ok = World.TryPlayCard(PlayerTeam, SelectedCardInstanceId, u.Position, targetUnitId: unitId);
+            if (ok) ProcessSimEvents();
+            CancelCardSelection();
+            return ok;
+        }
+
+        public bool TryPlaySelectedCardAtScreenPos(Vector2 screenPos)
+        {
+            if (!IsAimingCard || World == null) return false;
+            UpdateCardAimHover(screenPos, pointerOverUi: false);
+            if (!_hasValidAimPreview)
+            {
+                CancelCardSelection();
+                return false;
+            }
+
+            bool ok = World.TryPlayCard(PlayerTeam, SelectedCardInstanceId, _aimPreviewPos.ToSim(),
+                targetUnitId: _aimHoveredUnitId, targetBarrierId: _aimHoveredBarrierId, targetNodeId: _aimHoveredNodeId);
+            if (ok)
+            {
+                ProcessSimEvents();
+            }
+            CancelCardSelection();
+            return ok;
+        }
+
+        public void ToggleTacticalPause()
+        {
+            if (IsPreMatchOpen || World == null || World.IsMatchOver) return;
+            CancelCardSelection();
+            IsTacticalPauseOpen = !IsTacticalPauseOpen;
+            IsPaused = IsTacticalPauseOpen;
+        }
+
+        public void ApplyLiveTactics(
+            MainTactic mainTactic,
+            GroupRole groupARole,
+            GroupRole groupBRole,
+            int priorityEnemySquadIndex,
+            int[] markingEnemySquadIndices,
+            FormationRow[] rows,
+            int[] groups)
+        {
+            if (World == null) return;
+            TeamSide enemyTeam = PlayerTeam == TeamSide.Attacker ? TeamSide.Defender : TeamSide.Attacker;
+            int priorityUnitId = ResolveEnemyUnitIdBySquadIndex(enemyTeam, priorityEnemySquadIndex);
+            int[] markingUnitIds = new int[5] { -1, -1, -1, -1, -1 };
+            if (markingEnemySquadIndices != null)
+            {
+                for (int i = 0; i < Mathf.Min(5, markingEnemySquadIndices.Length); i++)
+                {
+                    markingUnitIds[i] = ResolveEnemyUnitIdBySquadIndex(enemyTeam, markingEnemySquadIndices[i]);
+                }
+            }
+            World.ApplyTeamTacticalConfig(PlayerTeam, mainTactic, PlayerCommands.Formation, groupARole, groupBRole,
+                priorityUnitId, markingUnitIds, rows, groups);
+            ProcessSimEvents();
+            PushFeed("战术暂停调整已生效！");
+        }
+
+        public void TriggerEmergencyRetreat()
+        {
+            if (World == null || IsPreMatchOpen) return;
+            var cmd = PlayerCommands;
+            if (cmd.Tempo == TempoLevel.EmergencyRetreat)
+            {
+                cmd.ForceAutoRevertTempo(TempoLevel.NormalSkirmish, World.Units);
+                World.RunAiDecisionPass();
+                PushFeed("取消紧急撤退，恢复常规交战");
+                return;
+            }
+            // Allow emergency retreat directly even if slot is recharging, ensuring responsive safety valve
+            cmd.DeploymentSlots = Mathf.Max(cmd.DeploymentSlots, World.Config.ExtremeTempoSlotCost);
+            SetTempo(TempoLevel.EmergencyRetreat);
+        }
+
         public void TogglePause()
         {
-            IsPaused = !IsPaused;
-            if (!IsPaused && SimSpeedScale <= 0.01f)
-            {
-                SimSpeedScale = _speedBeforePause;
-            }
+            ToggleTacticalPause();
         }
 
         public void ToggleSlowMo()
         {
+            if (IsPreMatchOpen || IsTacticalPauseOpen) return;
             IsPaused = false;
             SimSpeedScale = Mathf.Approximately(SimSpeedScale, 0.5f) ? 1.0f : 0.5f;
             _speedBeforePause = SimSpeedScale;
@@ -389,6 +805,8 @@ namespace Valkyrie.UnityBridge.Bootstrap
 
         public void SetSpeedScale(float scale)
         {
+            if (IsPreMatchOpen) return;
+            IsTacticalPauseOpen = false;
             IsPaused = false;
             SimSpeedScale = Mathf.Clamp(scale, 0.25f, 3.0f);
             _speedBeforePause = SimSpeedScale;
@@ -396,7 +814,8 @@ namespace Valkyrie.UnityBridge.Bootstrap
 
         public void RestartMatch()
         {
-            StartNewMatch(MatchSeed + 1);
+            IsPreMatchOpen = false;
+            StartNewMatch(MatchSeed + 1, openPreMatch: ShowPreMatchBoard);
         }
     }
 }

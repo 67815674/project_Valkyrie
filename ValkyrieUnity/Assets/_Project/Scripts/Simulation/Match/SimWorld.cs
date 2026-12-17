@@ -37,9 +37,12 @@ namespace Valkyrie.Simulation.Match
 
         private readonly OpponentCoachAI _defenderCoach = new OpponentCoachAI();
         private readonly OpponentCoachAI _attackerCoach = new OpponentCoachAI();
+        private readonly SquadPlaybookDirector _attackerPlaybook = new SquadPlaybookDirector();
+        private readonly SquadPlaybookDirector _defenderPlaybook = new SquadPlaybookDirector();
 
         public bool EnableDefenderCoachAI = true;
         public bool EnableAttackerCoachAI = false;
+        public bool UseCardAndBuffAirdrops = true;
 
         public float MatchTime { get; private set; }
         public int AttackerTickets { get; private set; }
@@ -50,6 +53,7 @@ namespace Valkyrie.Simulation.Match
 
         private float _aiTimer;
         private float _threatDecayWindowTimer;
+        private float _coachCardTimer;
         private int _nextUnitId = 1;
 
         public SimWorld(
@@ -79,6 +83,8 @@ namespace Valkyrie.Simulation.Match
             SpawnTeam(TeamSide.Attacker, atkSpecs, GreyboxSector01MapFactory.NodeAttackerRepair);
             SpawnTeam(TeamSide.Defender, defSpecs, GreyboxSector01MapFactory.NodeDefenderRepair);
 
+            AttackerCommands.ApplyFormationPreset(FormationPreset.Balanced, Units);
+            DefenderCommands.ApplyFormationPreset(FormationPreset.Balanced, Units);
             RunAiDecisionPass();
         }
 
@@ -158,19 +164,32 @@ namespace Valkyrie.Simulation.Match
             if (EnableAttackerCoachAI)
                 _attackerCoach.Tick(dt, AttackerCommands, Units, Airdrop.State, PointA.Owner, PointA.AttackerProgress, PointB.Owner, PointB.AttackerProgress, Config);
 
+            _coachCardTimer += dt;
+            if (_coachCardTimer >= 1.25f)
+            {
+                _coachCardTimer = 0f;
+                if (EnableDefenderCoachAI) TickCoachCardsAndInspire(DefenderCommands);
+                if (EnableAttackerCoachAI) TickCoachCardsAndInspire(AttackerCommands);
+            }
+
+            // 1.5 Update Squad Playbook Directors (D-006: LureAndAmbush / FocusedAssassination)
+            _attackerPlaybook.Tick(dt, MatchTime, AttackerCommands, Graph, Units, Config, Events);
+            _defenderPlaybook.Tick(dt, MatchTime, DefenderCommands, Graph, Units, Config, Events);
+
             // 2. Update Core Anchor & Synergy Windows
             UpdateSynergyAnchorsAndWindows(AttackerCommands);
             UpdateSynergyAnchorsAndWindows(DefenderCommands);
 
-            // 3. Update active Commander Barriers
+            // 3. Update active Commander Barriers & Smoke Screens
             UpdateBarriers(dt);
+            UpdateSmokeZones(dt);
 
-            // 4. Update Airdrop lifecycle
+            // 4. Update Airdrop lifecycle (D-006: random drop nodes yielding cards or team buffs)
             Airdrop.Tick(dt, MatchTime, Graph, Units, Config, Rng, Events, () =>
             {
                 AttackerCommands.AirdropPriorityActive = false;
                 DefenderCommands.AirdropPriorityActive = false;
-            });
+            }, useCardAndBuffDrops: UseCardAndBuffAirdrops);
 
             // 5. Update Units (respawn, timers, movement, melee, dodge, repair, attacks, separation)
             UpdateUnits(dt);
@@ -203,6 +222,7 @@ namespace Valkyrie.Simulation.Match
                 {
                     Units[i].RecentAttackerMask = 0UL;
                     Units[i].IncomingAttackersCount = 0;
+                    Units[i].LastCrossfireTierNotified = 0;
                 }
             }
 
@@ -241,6 +261,9 @@ namespace Valkyrie.Simulation.Match
                 }
             }
             cmd.CoreAnchorUnitId = bestCore;
+
+            // When SquadPlaybookDirector actively runs LureAndAmbush or FocusedAssassination, it owns synergy windows
+            if (cmd.MainTactic != MainTactic.BalancedSkirmish) return;
 
             if (cmd.SynergyWindowTimer > 0f || cmd.SynergyWindowCooldown > 0f) return;
 
@@ -451,6 +474,36 @@ namespace Valkyrie.Simulation.Match
                 if (u.ArmorBreakMarkTimer > 0f) u.ArmorBreakMarkTimer = Math.Max(0f, u.ArmorBreakMarkTimer - dt);
                 if (u.TacticalPulseBuffTimer > 0f) u.TacticalPulseBuffTimer = Math.Max(0f, u.TacticalPulseBuffTimer - dt);
                 if (u.DroneBuffTimer > 0f) u.DroneBuffTimer = Math.Max(0f, u.DroneBuffTimer - dt);
+                if (u.InspiredTimer > 0f) u.InspiredTimer = Math.Max(0f, u.InspiredTimer - dt);
+                if (u.AmbushExposedTimer > 0f) u.AmbushExposedTimer = Math.Max(0f, u.AmbushExposedTimer - dt);
+                if (u.ShieldTimer > 0f)
+                {
+                    u.ShieldTimer -= dt;
+                    if (u.ShieldTimer <= 0f)
+                    {
+                        u.Shield = 0f;
+                        u.ShieldTimer = 0f;
+                    }
+                }
+
+                // Emotion gauge update (D-006): rises while actively fighting, holds during brief lull, decays slowly when stagnant
+                if (!u.IsInspired)
+                {
+                    float idleTime = Math.Min(MatchTime - u.LastCombatActivityTime, MatchTime - u.LastDamagedTime);
+                    if (idleTime < 1.35f)
+                    {
+                        AddEmotion(u, Config.EmotionCombatGainPerSec * dt);
+                    }
+                    else if (idleTime > Config.EmotionStagnantGraceSeconds && u.Emotion > 0f)
+                    {
+                        float decayScale = u.Personality == PersonalityTag.Calm ? 0.65f : 1.0f;
+                        u.Emotion = Math.Max(0f, u.Emotion - Config.EmotionDecayPerSec * decayScale * dt);
+                        if (u.Emotion < 95f)
+                        {
+                            u.EmotionReadyNotified = false;
+                        }
+                    }
+                }
 
                 // Dynamic Melee Gap-Closing Movement (D-004)
                 if (u.IsClosingForMelee && !u.IsRetreating)
@@ -459,8 +512,11 @@ namespace Valkyrie.Simulation.Match
                 }
                 else if (u.IsMoving)
                 {
-                    // Graph-edge movement (with retreat speed boost or tactical pulse buff)
+                    // Graph-edge movement (with retreat speed boost, tactical pulse, inspire & haste buffs)
+                    var unitCmd = GetCommands(u.Team);
                     float speedMult = u.TacticalPulseBuffTimer > 0f ? 1.20f : 1.0f;
+                    if (u.IsInspired) speedMult *= Config.InspireSpeedMultiplier;
+                    if (unitCmd.HasTeamHaste) speedMult *= Config.TeamHasteSpeedMultiplier;
                     if (u.IsRetreating) speedMult *= Config.RetreatSpeedMultiplier;
                     if (u.IsDodging) speedMult *= 1.45f;
 
@@ -529,11 +585,12 @@ namespace Valkyrie.Simulation.Match
                 {
                     if (Airdrop.State.Phase == AirdropPhase.Available && u.CurrentNodeId == Airdrop.State.NodeId)
                     {
+                        Action<UnitState, AirdropState> handler = UseCardAndBuffAirdrops ? HandleCardOrBuffAirdropPickup : (Action<UnitState, AirdropState>)null;
                         Airdrop.TryPickup(u, MatchTime, Units, Config, Events, () =>
                         {
                             AttackerCommands.AirdropPriorityActive = false;
                             DefenderCommands.AirdropPriorityActive = false;
-                        });
+                        }, handler);
                     }
                     if (u.CarriedAirdrop != AirdropItemType.None)
                     {
@@ -573,8 +630,12 @@ namespace Valkyrie.Simulation.Match
                         }
                         if (validTarget)
                         {
-                            bool heavyMovingPenalty = u.IsMoving && u.Spec.MobilityEvasion < 0.25f;
-                            ExecutePrimaryAttack(u, target, heavyMovingPenalty);
+                            bool suppressRanged = u.SuppressFireForAmbush && SimVec3.Distance(u.Position, target.Position) >= 11f;
+                            if (!suppressRanged)
+                            {
+                                bool heavyMovingPenalty = u.IsMoving && u.Spec.MobilityEvasion < 0.25f;
+                                ExecutePrimaryAttack(u, target, heavyMovingPenalty);
+                            }
                         }
                     }
                 }
@@ -714,7 +775,10 @@ namespace Valkyrie.Simulation.Match
             float desiredGap = Math.Max(2.2f, unit.Spec.MeleeRange * 0.58f);
             if (dist > desiredGap)
             {
+                var unitCmd = GetCommands(unit.Team);
                 float speed = unit.Spec.MoveSpeed * 1.24f * (unit.TacticalPulseBuffTimer > 0f ? 1.18f : 1.0f);
+                if (unit.IsInspired) speed *= Config.InspireSpeedMultiplier;
+                if (unitCmd.HasTeamHaste) speed *= Config.TeamHasteSpeedMultiplier;
                 SimVec3 dir = (target.Position - unit.Position).Normalized;
                 float stepDist = Math.Min(dist - desiredGap, speed * dt);
                 unit.Position = ClampArenaPos(unit.Position + dir * stepDist);
@@ -770,7 +834,8 @@ namespace Valkyrie.Simulation.Match
         private void RunAiDecisionForUnit(UnitState u)
         {
             var cmd = GetCommands(u.Team);
-            var directive = CommandPriorityResolver.Resolve(u, cmd, Graph, Config, Airdrop.State.IsWarningOrAvailable);
+            int dropNodeId = Airdrop.State.IsWarningOrAvailable ? Airdrop.State.NodeId : -1;
+            var directive = CommandPriorityResolver.Resolve(u, cmd, Graph, Config, Airdrop.State.IsWarningOrAvailable, dropNodeId);
             u.EffectiveCautionThreshold = directive.EffectiveCautionThreshold;
             u.IsOperatingIndependently = directive.IsOperatingIndependently;
 
@@ -1010,7 +1075,7 @@ namespace Valkyrie.Simulation.Match
 
             Graph.ReleaseUnitSlots(unit.UnitId);
             var threatDir = unit.Team == TeamSide.Attacker ? new SimVec3(0f, 0f, 1f) : new SimVec3(0f, 0f, -1f);
-            var slot = Graph.ReserveSlot(nextNodeId, unit.UnitId, threatDir);
+            var slot = Graph.ReserveSlot(nextNodeId, unit.UnitId, threatDir, formationRow: (int)unit.FormationRow);
             SimVec3 targetPos;
             if (slot != null)
             {
@@ -1066,11 +1131,12 @@ namespace Valkyrie.Simulation.Match
             float bestDist = float.PositiveInfinity;
             for (int i = 0; i < Graph.Nodes.Count; i++)
             {
-                float d = SimVec3.FlatDistance(pos, Graph.Nodes[i].Position);
+                var n = Graph.Nodes[i];
+                float d = SimVec3.FlatDistance(pos, n.Position) + Math.Abs(pos.Y - n.Elevation) * 10f;
                 if (d < bestDist)
                 {
                     bestDist = d;
-                    bestId = Graph.Nodes[i].NodeId;
+                    bestId = n.NodeId;
                 }
             }
             return bestId;
@@ -1101,6 +1167,7 @@ namespace Valkyrie.Simulation.Match
         {
             attacker.Forward = (target.Position - attacker.Position).FlatNormalized;
             float interval = attacker.Spec.MeleeInterval * (attacker.TacticalPulseBuffTimer > 0f ? 0.85f : 1.0f);
+            if (attacker.IsInspired) interval *= Config.InspireAttackIntervalMultiplier;
             attacker.MeleeCooldown = interval;
             attacker.AttackCooldown = Math.Max(attacker.AttackCooldown, interval * 0.6f);
             attacker.LastMeleeSlashTime = MatchTime;
@@ -1112,8 +1179,11 @@ namespace Valkyrie.Simulation.Match
             }
 
             var dmg = CombatResolver.ComputeDamage(attacker, target, attacker.Spec.MeleePower, Graph, Config,
-                isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target));
+                isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target),
+                isAttackerOverloaded: GetCommands(attacker.Team).HasTeamOverload,
+                isAmbushExposed: target.AmbushExposedTimer > 0f);
             CombatResolver.ApplyEnergyDamage(attacker, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
+            OnPostDamageEmotionAndCrossfire(attacker, target, dmg.FinalDamage, ejected);
 
             Events.Emit(new SimEvent
             {
@@ -1133,15 +1203,20 @@ namespace Valkyrie.Simulation.Match
         private void ExecutePrimaryAttack(UnitState attacker, UnitState target, bool isMovingFirePenalty = false)
         {
             attacker.Forward = (target.Position - attacker.Position).FlatNormalized;
-            attacker.AttackCooldown = attacker.Spec.FireInterval * (attacker.TacticalPulseBuffTimer > 0f ? 0.85f : 1.0f);
+            float interval = attacker.Spec.FireInterval * (attacker.TacticalPulseBuffTimer > 0f ? 0.85f : 1.0f);
+            if (attacker.IsInspired) interval *= Config.InspireAttackIntervalMultiplier;
+            attacker.AttackCooldown = interval;
             if (attacker.Spec.PrimaryAttackEnergyCost > 0f && attacker.OverdriveTimer <= 0f)
             {
                 attacker.Energy = Math.Max(1f, attacker.Energy - attacker.Spec.PrimaryAttackEnergyCost);
             }
 
             var dmg = CombatResolver.ComputeDamage(attacker, target, attacker.Spec.BaseFirepower, Graph, Config,
-                isMelee: false, isMovingFirePenalty: isMovingFirePenalty, hasProtectCoreAura: HasProtectCoreAura(target));
+                isMelee: false, isMovingFirePenalty: isMovingFirePenalty, hasProtectCoreAura: HasProtectCoreAura(target),
+                isAttackerOverloaded: GetCommands(attacker.Team).HasTeamOverload,
+                isAmbushExposed: target.AmbushExposedTimer > 0f);
             CombatResolver.ApplyEnergyDamage(attacker, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
+            OnPostDamageEmotionAndCrossfire(attacker, target, dmg.FinalDamage, ejected);
 
             Events.Emit(new SimEvent
             {
@@ -1187,12 +1262,16 @@ namespace Valkyrie.Simulation.Match
         {
             if (decision.SkillIndex < 0 || decision.SkillIndex >= caster.Spec.Skills.Length) return;
             var skill = caster.Spec.Skills[decision.SkillIndex];
-            if (!caster.CanCastSkill(decision.SkillIndex, skill.EnergyCost)) return;
+            float costMult = GetSkillEnergyCostMultiplier(caster);
+            if (!caster.CanCastSkill(decision.SkillIndex, skill.EnergyCost, costMult)) return;
 
-            float paidEnergy = caster.OverdriveTimer > 0f ? 0f : skill.EnergyCost;
+            float paidEnergy = caster.OverdriveTimer > 0f ? 0f : skill.EnergyCost * costMult;
             caster.Energy = Math.Max(1f, caster.Energy - paidEnergy);
             caster.Stats.EnergySpentOnSkills += paidEnergy;
             caster.SkillCooldowns[decision.SkillIndex] = skill.Cooldown;
+            caster.LastCombatActivityTime = MatchTime;
+            AddEmotion(caster, Config.EmotionSkillCastGain);
+            bool casterOverloaded = GetCommands(caster.Team).HasTeamOverload;
 
             SimVec3 targetPos = caster.Position;
             switch (skill.Kind)
@@ -1221,8 +1300,10 @@ namespace Valkyrie.Simulation.Match
                         targetPos = impactCenter;
 
                         var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config,
-                            extraTracking: 0.25f, isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target));
+                            extraTracking: 0.25f, isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target),
+                            isAttackerOverloaded: casterOverloaded, isAmbushExposed: target.AmbushExposedTimer > 0f);
                         CombatResolver.ApplyEnergyDamage(caster, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
+                        OnPostDamageEmotionAndCrossfire(caster, target, dmg.FinalDamage, ejected);
 
                         Events.Emit(new SimEvent
                         {
@@ -1247,8 +1328,10 @@ namespace Valkyrie.Simulation.Match
                             if (SimVec3.Distance(other.Position, impactCenter) > skill.Radius) continue;
 
                             var splashDmg = CombatResolver.ComputeDamage(caster, other, skill.Power * 0.58f, Graph, Config,
-                                extraTracking: 0.25f, isMelee: true, hasProtectCoreAura: HasProtectCoreAura(other));
+                                extraTracking: 0.25f, isMelee: true, hasProtectCoreAura: HasProtectCoreAura(other),
+                                isAttackerOverloaded: casterOverloaded, isAmbushExposed: other.AmbushExposedTimer > 0f);
                             CombatResolver.ApplyEnergyDamage(caster, other, splashDmg.FinalDamage, MatchTime, Events, out bool splashEjected);
+                            OnPostDamageEmotionAndCrossfire(caster, other, splashDmg.FinalDamage, splashEjected);
 
                             Events.Emit(new SimEvent
                             {
@@ -1292,8 +1375,10 @@ namespace Valkyrie.Simulation.Match
 
                         target.DisruptedAimTimer = Math.Max(target.DisruptedAimTimer, skill.Duration);
                         var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config,
-                            isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target));
+                            isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target),
+                            isAttackerOverloaded: casterOverloaded, isAmbushExposed: target.AmbushExposedTimer > 0f);
                         CombatResolver.ApplyEnergyDamage(caster, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
+                        OnPostDamageEmotionAndCrossfire(caster, target, dmg.FinalDamage, ejected);
 
                         Events.Emit(new SimEvent
                         {
@@ -1330,8 +1415,10 @@ namespace Valkyrie.Simulation.Match
                         caster.Forward = (target.Position - caster.Position).FlatNormalized;
                         target.ArmorBreakMarkTimer = Math.Max(target.ArmorBreakMarkTimer, skill.Duration);
                         var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config,
-                            extraArmorPen: 0.30f, isMelee: false, hasProtectCoreAura: HasProtectCoreAura(target));
+                            extraArmorPen: 0.30f, isMelee: false, hasProtectCoreAura: HasProtectCoreAura(target),
+                            isAttackerOverloaded: casterOverloaded, isAmbushExposed: target.AmbushExposedTimer > 0f);
                         CombatResolver.ApplyEnergyDamage(caster, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
+                        OnPostDamageEmotionAndCrossfire(caster, target, dmg.FinalDamage, ejected);
                         if (ejected) HandleUnitEjection(caster, target);
                     }
                     break;
@@ -1422,6 +1509,15 @@ namespace Valkyrie.Simulation.Match
 
             unit.IsAlive = true;
             unit.Energy = unit.MaxEnergy;
+            unit.Shield = 0f;
+            unit.ShieldTimer = 0f;
+            unit.Emotion = 0f;
+            unit.EmotionReadyNotified = false;
+            unit.InspiredTimer = 0f;
+            unit.AmbushExposedTimer = 0f;
+            unit.LastCrossfireTierNotified = 0;
+            unit.ActivePlaybookRole = PlaybookRole.None;
+            unit.SuppressFireForAmbush = false;
             unit.RecentDamageTaken = 0f;
             unit.RecentAttackerMask = 0UL;
             unit.IncomingAttackersCount = 0;
@@ -1647,6 +1743,578 @@ namespace Valkyrie.Simulation.Match
                 if (Units[i].IsAlive && Units[i].Team == team) c++;
             }
             return c;
+        }
+
+        // --- D-006: Emotion / Inspire / Tactical Cards / Team Buffs / Playbook API ---
+
+        private float GetSkillEnergyCostMultiplier(UnitState unit)
+        {
+            float mult = 1f;
+            if (unit.IsInspired) mult *= Config.InspireSkillEnergyCostMultiplier;
+            if (GetCommands(unit.Team).HasTeamOverload) mult *= Config.TeamOverloadSkillCostMultiplier;
+            return mult;
+        }
+
+        private void UpdateSmokeZones(float dt)
+        {
+            for (int i = 0; i < Graph.Nodes.Count; i++)
+            {
+                var n = Graph.Nodes[i];
+                if (n.SmokeTimer > 0f)
+                {
+                    n.SmokeTimer = Math.Max(0f, n.SmokeTimer - dt);
+                }
+            }
+        }
+
+        public void AddEmotion(UnitState unit, float baseAmount)
+        {
+            if (unit == null || !unit.IsAlive || unit.IsInspired || baseAmount <= 0f) return;
+
+            float mult = 1.0f;
+            if (unit.Personality == PersonalityTag.Aggressive) mult *= 1.20f;
+            else if (unit.Personality == PersonalityTag.Steady) mult *= 1.05f;
+            if (GetCommands(unit.Team).HasTeamHaste) mult *= Config.TeamHasteEmotionGainMultiplier;
+
+            unit.Emotion = SimMath.Clamp(unit.Emotion + baseAmount * mult, 0f, Config.MaxEmotion);
+            if (unit.Emotion >= Config.MaxEmotion - 0.05f && !unit.EmotionReadyNotified)
+            {
+                unit.Emotion = Config.MaxEmotion;
+                unit.EmotionReadyNotified = true;
+                Events.Emit(new SimEvent
+                {
+                    Timestamp = MatchTime,
+                    Type = SimEventType.EmotionReady,
+                    Team = unit.Team,
+                    SourceUnitId = unit.UnitId,
+                    ToPos = unit.Position,
+                    Message = $"★ {unit.Spec.DisplayName} 情绪已满，可触发【激励】！"
+                });
+            }
+        }
+
+        private void OnPostDamageEmotionAndCrossfire(UnitState attacker, UnitState target, float finalDamage, bool ejected)
+        {
+            if (attacker != null && attacker.IsAlive)
+            {
+                AddEmotion(attacker, Config.EmotionHitDealtGain);
+                if (ejected)
+                {
+                    AddEmotion(attacker, Config.EmotionEjectionBonus);
+                }
+            }
+
+            if (target != null && target.IsAlive)
+            {
+                float takenMult = target.Personality == PersonalityTag.Cautious ? 1.15f : 1.0f;
+                AddEmotion(target, (finalDamage / 10f) * Config.EmotionDamageTakenPer10 * takenMult);
+
+                int tier = target.IncomingAttackersCount >= 3 ? 3 : (target.IncomingAttackersCount == 2 ? 2 : 0);
+                if (tier > target.LastCrossfireTierNotified)
+                {
+                    target.LastCrossfireTierNotified = tier;
+                    string label = tier >= 3 ? "三面围攻! 破掩体 +32%" : "交叉火力! +16%";
+                    Events.Emit(new SimEvent
+                    {
+                        Timestamp = MatchTime,
+                        Type = SimEventType.CrossfireTriggered,
+                        Team = attacker != null ? attacker.Team : TeamSide.Neutral,
+                        SourceUnitId = attacker != null ? attacker.UnitId : -1,
+                        TargetUnitId = target.UnitId,
+                        ToPos = target.Position,
+                        Value = tier,
+                        Message = label
+                    });
+                    if (tier >= 3)
+                    {
+                        Events.Emit(new SimEvent
+                        {
+                            Timestamp = MatchTime,
+                            Type = SimEventType.ReasonBubble,
+                            Team = target.Team,
+                            SourceUnitId = target.UnitId,
+                            ToPos = target.Position,
+                            Message = label
+                        });
+                    }
+                }
+            }
+        }
+
+        public bool TryInspireUnit(TeamSide team, int unitId)
+        {
+            var unit = GetUnit(unitId);
+            if (unit == null || !unit.IsAlive || unit.Team != team) return false;
+            if (!unit.IsEmotionFull || unit.IsInspired) return false;
+
+            unit.Emotion = 0f;
+            unit.EmotionReadyNotified = false;
+            unit.InspiredTimer = Config.InspireDurationSeconds;
+            unit.DisruptedAimTimer = 0f;
+            unit.EmpSilencedTimer = Math.Max(0f, unit.EmpSilencedTimer - 1.5f);
+            unit.AttackCooldown *= 0.5f;
+            unit.MeleeCooldown *= 0.5f;
+            unit.NeedImmediateRethink = true;
+            unit.LastCombatActivityTime = MatchTime;
+            unit.Stats.TimesInspired++;
+
+            // Single-button Inspire automatically adapts secondary perk to unit's current role/state
+            string bubble;
+            if (unit.IsRetreating || unit.WasRetreatingToRepair || unit.EnergyPercent < 32f)
+            {
+                GrantShield(unit, Config.InspireEmergencyShield, Config.ShieldDefaultDuration);
+                unit.DodgeEvasionTimer = Math.Max(unit.DodgeEvasionTimer, 0.9f);
+                bubble = "收到！紧急突围！";
+            }
+            else if (unit.Spec.Direction == DesignDirection.Bastion || unit.ActivePlaybookRole == PlaybookRole.Bait)
+            {
+                GrantShield(unit, Config.InspireTankShield, Config.ShieldDefaultDuration);
+                bubble = "高燃！交给我顶住！";
+            }
+            else if (unit.Spec.Direction == DesignDirection.Commander)
+            {
+                GrantShield(unit, Config.InspireCommanderShield, Config.ShieldDefaultDuration);
+                for (int i = 0; i < Units.Count; i++)
+                {
+                    var ally = Units[i];
+                    if (ally.IsAlive && ally.Team == team && SimVec3.Distance(ally.Position, unit.Position) <= 22f)
+                    {
+                        ally.TacticalPulseBuffTimer = Math.Max(ally.TacticalPulseBuffTimer, 3.8f);
+                    }
+                }
+                bubble = "全队同步响应！";
+            }
+            else
+            {
+                unit.OverdriveTimer = Math.Max(unit.OverdriveTimer, Config.InspireDpsOverdriveSeconds);
+                unit.DodgeCooldown = 0f;
+                bubble = "情绪拉满！上！";
+            }
+
+            Events.Emit(new SimEvent
+            {
+                Timestamp = MatchTime,
+                Type = SimEventType.UnitInspired,
+                Team = team,
+                SourceUnitId = unit.UnitId,
+                ToPos = unit.Position,
+                Value = Config.InspireDurationSeconds,
+                Message = $"⚡ 激励【{unit.Spec.DisplayName}】进入高燃态 ({Config.InspireDurationSeconds:F1}s)！"
+            });
+            Events.Emit(new SimEvent
+            {
+                Timestamp = MatchTime,
+                Type = SimEventType.ReasonBubble,
+                Team = team,
+                SourceUnitId = unit.UnitId,
+                ToPos = unit.Position,
+                Message = bubble
+            });
+
+            RunAiDecisionForUnit(unit);
+            return true;
+        }
+
+        private static void GrantShield(UnitState unit, float amount, float duration)
+        {
+            unit.Shield = Math.Max(unit.Shield, amount);
+            unit.ShieldTimer = Math.Max(unit.ShieldTimer, duration);
+        }
+
+        public void DealStarterCards(TeamSide team, IReadOnlyList<TacticalCardType> cards)
+        {
+            var cmd = GetCommands(team);
+            cmd.CardHand.Clear();
+            if (cards == null) return;
+
+            int limit = Math.Min(cards.Count, Config.MaxStarterCards);
+            for (int i = 0; i < limit; i++)
+            {
+                if (cmd.TryAddCard(cards[i], Config.MaxCardHandSize, out var added))
+                {
+                    Events.Emit(new SimEvent
+                    {
+                        Timestamp = MatchTime,
+                        Type = SimEventType.CardDealt,
+                        Team = team,
+                        NodeOrSlotId = added.InstanceId,
+                        Value = (float)added.Type,
+                        Message = $"起手卡牌：【{TacticalCardCatalog.GetCardName(added.Type)}】"
+                    });
+                }
+            }
+        }
+
+        private void HandleCardOrBuffAirdropPickup(UnitState unit, AirdropState drop)
+        {
+            AddEmotion(unit, Config.EmotionAirdropBonus);
+            var cmd = GetCommands(unit.Team);
+
+            if (drop.IsBuffDrop && drop.PendingBuffType != TeamBuffType.None)
+            {
+                ApplyTeamBuff(unit.Team, drop.PendingBuffType, "空投");
+                return;
+            }
+
+            TacticalCardType cardType = drop.PendingCardType != TacticalCardType.None
+                ? drop.PendingCardType
+                : TacticalCardCatalog.RollRandomCard(Rng);
+
+            if (cmd.TryAddCard(cardType, Config.MaxCardHandSize, out var added))
+            {
+                Events.Emit(new SimEvent
+                {
+                    Timestamp = MatchTime,
+                    Type = SimEventType.CardDealt,
+                    Team = unit.Team,
+                    SourceUnitId = unit.UnitId,
+                    NodeOrSlotId = added.InstanceId,
+                    ToPos = unit.Position,
+                    Value = (float)added.Type,
+                    Message = $"获得卡牌：【{TacticalCardCatalog.GetCardName(added.Type)}】"
+                });
+            }
+            else
+            {
+                // Hand full overflow -> grant modest team energy & emotion so contesting drops always pays off
+                for (int i = 0; i < Units.Count; i++)
+                {
+                    var ally = Units[i];
+                    if (!ally.IsAlive || ally.Team != unit.Team) continue;
+                    ally.Energy = SimMath.Clamp(ally.Energy + Config.CardOverflowEnergyBonus, 0f, ally.MaxEnergy);
+                    AddEmotion(ally, Config.CardOverflowEmotionBonus);
+                }
+                Events.Emit(new SimEvent
+                {
+                    Timestamp = MatchTime,
+                    Type = SimEventType.TeamBuffApplied,
+                    Team = unit.Team,
+                    SourceUnitId = unit.UnitId,
+                    ToPos = unit.Position,
+                    Message = $"手牌已满，空投转化为全队 +{Config.CardOverflowEnergyBonus:F0} 能量与 +{Config.CardOverflowEmotionBonus:F0} 情绪！"
+                });
+            }
+        }
+
+        public void ApplyTeamBuff(TeamSide team, TeamBuffType buff, string sourceLabel = "空投")
+        {
+            var cmd = GetCommands(team);
+            string desc;
+            if (buff == TeamBuffType.TeamOverload)
+            {
+                cmd.TeamOverloadTimer = Math.Max(cmd.TeamOverloadTimer, Config.TeamOverloadDuration);
+                desc = $"技能低耗 / 输出 +{(Config.TeamOverloadDamageMultiplier - 1f) * 100f:F0}% ({Config.TeamOverloadDuration:F0}s)";
+            }
+            else if (buff == TeamBuffType.BattlefieldHaste)
+            {
+                cmd.TeamHasteTimer = Math.Max(cmd.TeamHasteTimer, Config.TeamHasteDuration);
+                desc = $"移速 +{(Config.TeamHasteSpeedMultiplier - 1f) * 100f:F0}% / 情绪涨速提升 ({Config.TeamHasteDuration:F0}s)";
+            }
+            else
+            {
+                return;
+            }
+
+            Events.Emit(new SimEvent
+            {
+                Timestamp = MatchTime,
+                Type = SimEventType.TeamBuffApplied,
+                Team = team,
+                Value = (float)buff,
+                Message = $"★ {sourceLabel}增幅【{TacticalCardCatalog.GetBuffName(buff)}】：{desc}"
+            });
+        }
+
+        public bool TryPlayCard(TeamSide team, int cardInstanceId, SimVec3 worldPos, int targetUnitId = -1, int targetBarrierId = -1, int targetNodeId = -1)
+        {
+            var cmd = GetCommands(team);
+            int foundIdx = -1;
+            for (int i = 0; i < cmd.CardHand.Count; i++)
+            {
+                if (cmd.CardHand[i].InstanceId == cardInstanceId)
+                {
+                    foundIdx = i;
+                    break;
+                }
+            }
+            if (foundIdx < 0) return false;
+
+            var card = cmd.CardHand[foundIdx];
+            SimVec3 effectPos = worldPos;
+            string detail;
+
+            switch (card.Type)
+            {
+                case TacticalCardType.EmergencyBarrier:
+                {
+                    var slot = targetBarrierId >= 0 ? Graph.GetBarrier(targetBarrierId) : Graph.FindNearestAvailableBarrier(worldPos);
+                    if (slot == null || slot.IsActive) return false;
+                    slot.Activate(team, ownerUnitId: -100, Config.CardBarrierHp, Config.CardBarrierDuration);
+                    effectPos = slot.Center;
+                    detail = $"在 {slot.Name} 升起应急屏障 ({Config.CardBarrierDuration:F0}s)";
+                    Events.Emit(new SimEvent
+                    {
+                        Timestamp = MatchTime,
+                        Type = SimEventType.BarrierSpawned,
+                        Team = team,
+                        NodeOrSlotId = slot.BarrierId,
+                        ToPos = slot.Center,
+                        Message = $"[卡牌] 部署 {slot.Name}"
+                    });
+                    break;
+                }
+
+                case TacticalCardType.EmpGrenade:
+                {
+                    var node = targetNodeId >= 0 ? Graph.GetNode(targetNodeId) : null;
+                    if (node != null) effectPos = node.Position;
+                    int hitCount = 0;
+                    for (int i = 0; i < Units.Count; i++)
+                    {
+                        var e = Units[i];
+                        if (!e.IsAlive || e.Team == team) continue;
+                        if (SimVec3.FlatDistance(e.Position, effectPos) <= Config.CardEmpRadius)
+                        {
+                            hitCount++;
+                            e.Energy = Math.Max(4f, e.Energy - Config.CardEmpEnergyDrain);
+                            e.EmpSilencedTimer = Math.Max(e.EmpSilencedTimer, Config.CardEmpSilenceDuration);
+                            e.ArmorBreakMarkTimer = Math.Max(e.ArmorBreakMarkTimer, Config.CardEmpArmorBreakDuration);
+                            e.IsSieged = false;
+                            e.SiegeTimer = 0f;
+                            e.LastCombatActivityTime = MatchTime;
+                            e.NeedImmediateRethink = true;
+                            Events.Emit(new SimEvent
+                            {
+                                Timestamp = MatchTime,
+                                Type = SimEventType.ReasonBubble,
+                                Team = e.Team,
+                                SourceUnitId = e.UnitId,
+                                ToPos = e.Position,
+                                Message = "EMP 过载打断！"
+                            });
+                        }
+                    }
+                    detail = hitCount > 0 ? $"EMP 命中 {hitCount} 名敌军！" : "EMP 引爆（未命中敌军）";
+                    break;
+                }
+
+                case TacticalCardType.SmokeScreen:
+                {
+                    var node = targetNodeId >= 0 ? Graph.GetNode(targetNodeId) : Graph.FindClosestNode(worldPos);
+                    if (node == null) return false;
+                    node.SmokeTimer = Math.Max(node.SmokeTimer, Config.CardSmokeDuration);
+                    effectPos = node.Position;
+                    detail = $"在 {node.Name} 展开烟幕 ({Config.CardSmokeDuration:F0}s)";
+                    Events.Emit(new SimEvent
+                    {
+                        Timestamp = MatchTime,
+                        Type = SimEventType.SmokeDeployed,
+                        Team = team,
+                        NodeOrSlotId = node.NodeId,
+                        ToPos = node.Position,
+                        Value = Config.CardSmokeDuration,
+                        Message = $"[卡牌] {detail}"
+                    });
+                    break;
+                }
+
+                case TacticalCardType.EnergyBattery:
+                {
+                    UnitState ally = targetUnitId >= 0 ? GetUnit(targetUnitId) : null;
+                    if (ally == null || !ally.IsAlive || ally.Team != team)
+                    {
+                        // Fallback: lowest-energy alive ally closest to drop point
+                        float bestScore = float.PositiveInfinity;
+                        for (int i = 0; i < Units.Count; i++)
+                        {
+                            var u = Units[i];
+                            if (!u.IsAlive || u.Team != team) continue;
+                            float s = SimVec3.FlatDistance(u.Position, worldPos) + u.EnergyPercent * 0.25f;
+                            if (s < bestScore)
+                            {
+                                bestScore = s;
+                                ally = u;
+                            }
+                        }
+                    }
+                    if (ally == null) return false;
+                    ally.Energy = SimMath.Clamp(ally.Energy + Config.CardBatteryEnergyRestore, 0f, ally.MaxEnergy);
+                    GrantShield(ally, Config.CardBatteryShield, Config.ShieldDefaultDuration);
+                    ally.DisruptedAimTimer = 0f;
+                    AddEmotion(ally, Config.CardBatteryEmotionBonus);
+                    effectPos = ally.Position;
+                    detail = $"为 {ally.Spec.DisplayName} 回复 +{Config.CardBatteryEnergyRestore:F0} 能量与护盾！";
+                    Events.Emit(new SimEvent
+                    {
+                        Timestamp = MatchTime,
+                        Type = SimEventType.ReasonBubble,
+                        Team = team,
+                        SourceUnitId = ally.UnitId,
+                        ToPos = ally.Position,
+                        Message = "收到能源补给！"
+                    });
+                    break;
+                }
+
+                default:
+                    return false;
+            }
+
+            cmd.CardHand.RemoveAt(foundIdx);
+            Events.Emit(new SimEvent
+            {
+                Timestamp = MatchTime,
+                Type = SimEventType.CardPlayed,
+                Team = team,
+                NodeOrSlotId = (int)card.Type,
+                TargetUnitId = targetUnitId,
+                ToPos = effectPos,
+                Value = (float)card.Type,
+                Message = $"打出卡牌【{TacticalCardCatalog.GetCardName(card.Type)}】：{detail}"
+            });
+
+            RunAiDecisionPass();
+            return true;
+        }
+
+        public void ApplyTeamTacticalConfig(
+            TeamSide team,
+            MainTactic mainTactic,
+            FormationPreset formation,
+            GroupRole groupARole,
+            GroupRole groupBRole,
+            int priorityTargetUnitId,
+            int[] markingTargets,
+            FormationRow[] rows,
+            int[] groups)
+        {
+            var cmd = GetCommands(team);
+            cmd.Formation = formation;
+            cmd.SetGroupRole(0, groupARole);
+            cmd.SetGroupRole(1, groupBRole);
+            cmd.SetPriorityTarget(priorityTargetUnitId);
+
+            if (markingTargets != null)
+            {
+                for (int i = 0; i < Math.Min(markingTargets.Length, cmd.MarkingTargets.Length); i++)
+                {
+                    cmd.MarkingTargets[i] = markingTargets[i];
+                }
+            }
+
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var u = Units[i];
+                if (u.Team != team) continue;
+                if (rows != null && u.SquadIndex >= 0 && u.SquadIndex < rows.Length)
+                {
+                    u.FormationRow = rows[u.SquadIndex];
+                }
+                if (groups != null && u.SquadIndex >= 0 && u.SquadIndex < groups.Length)
+                {
+                    u.TacticalGroupId = groups[u.SquadIndex] == 1 ? 1 : 0;
+                }
+                u.NeedImmediateRethink = true;
+            }
+
+            cmd.SetMainTactic(mainTactic);
+            RunAiDecisionPass();
+        }
+
+        private void TickCoachCardsAndInspire(TeamCommandState cmd)
+        {
+            // Conservative AI Coach usage of Inspire & Cards (leaves skill-expression upside for human players)
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var u = Units[i];
+                if (!u.IsAlive || u.Team != cmd.Team || !u.IsEmotionFull || u.IsInspired) continue;
+                if (u.IsActivelyFighting(MatchTime, 2.5f) && (u.EnergyPercent < 68f || cmd.Tempo == TempoLevel.FullPush))
+                {
+                    TryInspireUnit(cmd.Team, u.UnitId);
+                    break;
+                }
+            }
+
+            if (cmd.CardHand.Count == 0) return;
+
+            var card = cmd.CardHand[0];
+            switch (card.Type)
+            {
+                case TacticalCardType.EnergyBattery:
+                {
+                    UnitState lowest = null;
+                    float minE = 42f;
+                    for (int i = 0; i < Units.Count; i++)
+                    {
+                        var u = Units[i];
+                        if (u.IsAlive && u.Team == cmd.Team && u.EnergyPercent < minE)
+                        {
+                            minE = u.EnergyPercent;
+                            lowest = u;
+                        }
+                    }
+                    if (lowest != null) TryPlayCard(cmd.Team, card.InstanceId, lowest.Position, targetUnitId: lowest.UnitId);
+                    break;
+                }
+
+                case TacticalCardType.EmpGrenade:
+                {
+                    for (int i = 0; i < Units.Count; i++)
+                    {
+                        var e = Units[i];
+                        if (!e.IsAlive || e.Team == cmd.Team) continue;
+                        int cluster = 0;
+                        for (int j = 0; j < Units.Count; j++)
+                        {
+                            var o = Units[j];
+                            if (o.IsAlive && o.Team != cmd.Team && SimVec3.FlatDistance(e.Position, o.Position) <= Config.CardEmpRadius * 0.8f)
+                                cluster++;
+                        }
+                        if (cluster >= 2)
+                        {
+                            TryPlayCard(cmd.Team, card.InstanceId, e.Position);
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                case TacticalCardType.EmergencyBarrier:
+                {
+                    for (int i = 0; i < Graph.Barriers.Count; i++)
+                    {
+                        var b = Graph.Barriers[i];
+                        if (b.IsActive) continue;
+                        int enemiesNear = 0;
+                        for (int j = 0; j < Units.Count; j++)
+                        {
+                            var e = Units[j];
+                            if (e.IsAlive && e.Team != cmd.Team && SimVec3.FlatDistance(e.Position, b.Center) <= 13f)
+                                enemiesNear++;
+                        }
+                        if (enemiesNear >= 2)
+                        {
+                            TryPlayCard(cmd.Team, card.InstanceId, b.Center, targetBarrierId: b.BarrierId);
+                            break;
+                        }
+                    }
+                    break;
+                }
+
+                case TacticalCardType.SmokeScreen:
+                {
+                    for (int i = 0; i < Units.Count; i++)
+                    {
+                        var u = Units[i];
+                        if (u.IsAlive && u.Team == cmd.Team && u.EnergyPercent < 42f && u.IsInCombat(MatchTime))
+                        {
+                            TryPlayCard(cmd.Team, card.InstanceId, u.Position, targetNodeId: u.CurrentNodeId);
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
         }
     }
 }

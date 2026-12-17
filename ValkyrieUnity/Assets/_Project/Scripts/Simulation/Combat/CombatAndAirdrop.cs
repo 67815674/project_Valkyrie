@@ -32,7 +32,9 @@ namespace Valkyrie.Simulation.Combat
             float extraTracking = 0f,
             bool isMelee = false,
             bool isMovingFirePenalty = false,
-            bool hasProtectCoreAura = false)
+            bool hasProtectCoreAura = false,
+            bool isAttackerOverloaded = false,
+            bool isAmbushExposed = false)
         {
             float dist = SimVec3.Distance(attacker.Position, target.Position);
 
@@ -58,13 +60,21 @@ namespace Valkyrie.Simulation.Combat
             SimVec3 dirTargetToAttacker = (attacker.Position - target.Position).FlatNormalized;
             bool isRearFlank = SimVec3.Dot(target.Forward.FlatNormalized, dirTargetToAttacker) < -0.35f;
 
-            if (!isMelee && slot != null && !target.IsMoving)
+            int crossfireCount = target.IncomingAttackersCount;
+            bool coverBrokenByCrossfire = crossfireCount >= 3;
+
+            if (!isMelee && !coverBrokenByCrossfire && slot != null && !target.IsMoving)
             {
                 float coverAlign = SimVec3.Dot(slot.CoverFacing, dirTargetToAttacker);
                 if (coverAlign > 0.2f && elevDelta < 2.5f)
                 {
                     terrainMod *= (1f - slot.CoverReduction);
                 }
+            }
+
+            if (target.FormationRow == FormationRow.Front && !isRearFlank)
+            {
+                terrainMod *= 0.94f;
             }
 
             if (target.DroneBuffTimer > 0f)
@@ -84,6 +94,10 @@ namespace Valkyrie.Simulation.Combat
 
             // 3. Mobility evasion + Active Jet-Dodge + Disengage retreat evasion (D-004)
             float baseTracking = isMelee ? attacker.Spec.MeleeTracking : attacker.Spec.TrackingAccuracy;
+            if (!isMelee && attacker.FormationRow == FormationRow.Back)
+            {
+                baseTracking += 0.06f;
+            }
             float tracking = SimMath.Clamp01(baseTracking + extraTracking);
             if (!isMelee && attacker.DisruptedAimTimer > 0f)
             {
@@ -98,6 +112,15 @@ namespace Valkyrie.Simulation.Combat
                 // Active thruster sidestep dodges most incoming ranged shots; melee sweeps still catch part of it
                 float dodgeGain = isMelee ? config.JetDodgeEvasionBonus * 0.35f : config.JetDodgeEvasionBonus;
                 targetEvasion = Math.Min(0.85f, targetEvasion + dodgeGain);
+            }
+
+            if (crossfireCount >= 3)
+            {
+                targetEvasion *= config.Crossfire3EvasionScale;
+            }
+            else if (crossfireCount == 2)
+            {
+                targetEvasion *= config.Crossfire2EvasionScale;
             }
 
             float effectiveEvasion = targetEvasion * (1f - tracking * (isMelee ? 0.90f : 0.78f));
@@ -126,6 +149,11 @@ namespace Valkyrie.Simulation.Combat
             if (attacker.TacticalPulseBuffTimer > 0f) buffMult *= 1.16f;
             if (!isMelee && attacker.DisruptedAimTimer > 0f) buffMult *= 0.72f;
             if (target.ArmorBreakMarkTimer > 0f) buffMult *= 1.12f;
+            if (attacker.InspiredTimer > 0f) buffMult *= config.InspireDamageMultiplier;
+            if (isAttackerOverloaded) buffMult *= config.TeamOverloadDamageMultiplier;
+            if (isAmbushExposed || target.AmbushExposedTimer > 0f) buffMult *= config.AmbushExposedDamageMultiplier;
+            if (crossfireCount >= 3) buffMult *= config.Crossfire3DamageMultiplier;
+            else if (crossfireCount == 2) buffMult *= config.Crossfire2DamageMultiplier;
 
             float finalDmg = basePower * rangeFalloff * terrainMod * mobilityMod * armorPenMod * buffMult;
             return new DamageBreakdown
@@ -151,10 +179,29 @@ namespace Valkyrie.Simulation.Combat
             if (!target.IsAlive) return false;
 
             float prevEnergyPct = target.EnergyPercent;
-            float applied = Math.Min(target.Energy, Math.Max(0f, damage));
+            float incoming = Math.Max(0f, damage);
+            float shieldAbsorbed = 0f;
+            if (target.Shield > 0f && incoming > 0f)
+            {
+                shieldAbsorbed = Math.Min(target.Shield, incoming);
+                target.Shield -= shieldAbsorbed;
+                incoming -= shieldAbsorbed;
+                if (target.Shield <= 0.01f)
+                {
+                    target.Shield = 0f;
+                    target.ShieldTimer = 0f;
+                }
+            }
+
+            float applied = Math.Min(target.Energy, incoming);
             target.Energy -= applied;
             target.LastDamagedTime = now;
-            target.RecentDamageTaken += applied;
+            target.LastCombatActivityTime = now;
+            if (attacker != null)
+            {
+                attacker.LastCombatActivityTime = now;
+            }
+            target.RecentDamageTaken += applied + shieldAbsorbed * 0.35f;
             if (attacker != null && attacker.UnitId >= 1 && attacker.UnitId <= 64)
             {
                 target.RecentAttackerMask |= 1UL << (attacker.UnitId - 1);
@@ -175,12 +222,18 @@ namespace Valkyrie.Simulation.Combat
 
             if (attacker != null)
             {
-                attacker.Stats.EffectiveDamageDealt += applied;
+                attacker.Stats.EffectiveDamageDealt += applied + shieldAbsorbed;
             }
 
             if (target.Energy <= 0.01f)
             {
                 target.Energy = 0f;
+                target.Shield = 0f;
+                target.ShieldTimer = 0f;
+                target.Emotion = 0f;
+                target.EmotionReadyNotified = false;
+                target.InspiredTimer = 0f;
+                target.AmbushExposedTimer = 0f;
                 target.IsAlive = false;
                 target.IsMoving = false;
                 target.IsClosingForMelee = false;
@@ -211,12 +264,28 @@ namespace Valkyrie.Simulation.Combat
     {
         public AirdropPhase Phase = AirdropPhase.Inactive;
         public AirdropItemType ItemType = AirdropItemType.None;
+        public bool IsBuffDrop;
+        public TacticalCardType PendingCardType = TacticalCardType.None;
+        public TeamBuffType PendingBuffType = TeamBuffType.None;
         public int NodeId = GreyboxSector01MapFactory.NodeAirdropCenter;
         public float CountdownTimer;
         public int CarrierUnitId = -1;
         public float NextScheduleTime;
 
         public bool IsWarningOrAvailable => Phase == AirdropPhase.Warning || Phase == AirdropPhase.Available;
+
+        public string GetRewardDisplayName()
+        {
+            if (IsBuffDrop && PendingBuffType != TeamBuffType.None)
+            {
+                return $"增幅:{TacticalCardCatalog.GetBuffName(PendingBuffType)}";
+            }
+            if (PendingCardType != TacticalCardType.None)
+            {
+                return $"卡牌:{TacticalCardCatalog.GetCardName(PendingCardType)}";
+            }
+            return GetItemDisplayName(ItemType);
+        }
 
         public static string GetItemDisplayName(AirdropItemType item)
         {
@@ -248,7 +317,8 @@ namespace Valkyrie.Simulation.Combat
             SimBalanceConfig config,
             DeterministicRng rng,
             SimEventBus events,
-            Action onAirdropResolvedOrExpired)
+            Action onAirdropResolvedOrExpired,
+            bool useCardAndBuffDrops = false)
         {
             switch (State.Phase)
             {
@@ -256,10 +326,25 @@ namespace Valkyrie.Simulation.Combat
                     if (now >= State.NextScheduleTime)
                     {
                         State.Phase = AirdropPhase.Warning;
-                        State.NodeId = GreyboxSector01MapFactory.NodeAirdropCenter;
+                        State.NodeId = useCardAndBuffDrops
+                            ? PickRandomDropNode(rng)
+                            : GreyboxSector01MapFactory.NodeAirdropCenter;
                         State.ItemType = (AirdropItemType)rng.NextInt(1, 5);
+                        if (useCardAndBuffDrops)
+                        {
+                            State.IsBuffDrop = rng.NextFloat01() >= config.AirdropCardChance;
+                            State.PendingCardType = State.IsBuffDrop ? TacticalCardType.None : TacticalCardCatalog.RollRandomCard(rng);
+                            State.PendingBuffType = State.IsBuffDrop ? TacticalCardCatalog.RollRandomBuff(rng) : TeamBuffType.None;
+                        }
+                        else
+                        {
+                            State.IsBuffDrop = false;
+                            State.PendingCardType = TacticalCardType.None;
+                            State.PendingBuffType = TeamBuffType.None;
+                        }
                         State.CountdownTimer = config.AirdropWarningDuration;
                         var node = graph.GetNode(State.NodeId);
+                        string nodeName = node != null ? node.Name : "空投区";
                         events.Emit(new SimEvent
                         {
                             Timestamp = now,
@@ -267,7 +352,7 @@ namespace Valkyrie.Simulation.Combat
                             NodeOrSlotId = State.NodeId,
                             ToPos = node != null ? node.Position : SimVec3.Zero,
                             Value = State.CountdownTimer,
-                            Message = $"空投预警：{AirdropState.GetItemDisplayName(State.ItemType)} ({State.CountdownTimer:F0}s)"
+                            Message = $"空投预警[{nodeName}]：{State.GetRewardDisplayName()} ({State.CountdownTimer:F0}s)"
                         });
                     }
                     break;
@@ -279,13 +364,14 @@ namespace Valkyrie.Simulation.Combat
                         State.Phase = AirdropPhase.Available;
                         State.CountdownTimer = config.AirdropExpireDuration;
                         var node = graph.GetNode(State.NodeId);
+                        string nodeName = node != null ? node.Name : "空投区";
                         events.Emit(new SimEvent
                         {
                             Timestamp = now,
                             Type = SimEventType.AirdropSpawned,
                             NodeOrSlotId = State.NodeId,
                             ToPos = node != null ? node.Position : SimVec3.Zero,
-                            Message = $"空投落地：{AirdropState.GetItemDisplayName(State.ItemType)}"
+                            Message = $"空投落地[{nodeName}]：{State.GetRewardDisplayName()}"
                         });
                     }
                     break;
@@ -315,12 +401,14 @@ namespace Valkyrie.Simulation.Combat
             IReadOnlyList<UnitState> allUnits,
             SimBalanceConfig config,
             SimEventBus events,
-            Action onAirdropPicked)
+            Action onAirdropPicked,
+            Action<UnitState, AirdropState> customRewardHandler = null)
         {
             if (State.Phase != AirdropPhase.Available) return false;
             if (!unit.IsAlive || unit.CurrentNodeId != State.NodeId || unit.IsMoving) return false;
 
             var item = State.ItemType;
+            string rewardLabel = customRewardHandler != null ? State.GetRewardDisplayName() : AirdropState.GetItemDisplayName(item);
             unit.Stats.AirdropsSecured++;
 
             events.Emit(new SimEvent
@@ -331,8 +419,16 @@ namespace Valkyrie.Simulation.Combat
                 SourceUnitId = unit.UnitId,
                 NodeOrSlotId = State.NodeId,
                 ToPos = unit.Position,
-                Message = $"{unit.Spec.DisplayName} 抢下 {AirdropState.GetItemDisplayName(item)}"
+                Message = $"{unit.Spec.DisplayName} 抢下 {rewardLabel}"
             });
+
+            if (customRewardHandler != null)
+            {
+                customRewardHandler(unit, State);
+                ResetToInactive(now, config);
+                onAirdropPicked?.Invoke();
+                return true;
+            }
 
             bool shouldCarry = unit.Spec.CanCarryAirdrop
                 && (item == AirdropItemType.EnergyBattery || item == AirdropItemType.OverdriveCore)
@@ -466,10 +562,22 @@ namespace Valkyrie.Simulation.Combat
             });
         }
 
+        private static int PickRandomDropNode(DeterministicRng rng)
+        {
+            float roll = rng.NextFloat01();
+            if (roll < 0.60f) return GreyboxSector01MapFactory.NodeAirdropCenter;
+            if (roll < 0.76f) return GreyboxSector01MapFactory.NodeFlankWest;
+            if (roll < 0.92f) return GreyboxSector01MapFactory.NodeFlankEast;
+            return GreyboxSector01MapFactory.NodeMidBuffer;
+        }
+
         private void ResetToInactive(float now, SimBalanceConfig config)
         {
             State.Phase = AirdropPhase.Inactive;
             State.ItemType = AirdropItemType.None;
+            State.IsBuffDrop = false;
+            State.PendingCardType = TacticalCardType.None;
+            State.PendingBuffType = TeamBuffType.None;
             State.CarrierUnitId = -1;
             State.CountdownTimer = 0f;
             State.NextScheduleTime = now + config.AirdropInterval;

@@ -50,6 +50,45 @@ namespace Valkyrie.Simulation.Units
         TacticalDrone = 4  // 便携式战术装置（单向掩体/侦察增益）
     }
 
+    public enum FormationRow
+    {
+        Front = 0, // 前排
+        Mid = 1,   // 中排
+        Back = 2   // 后排
+    }
+
+    public enum FormationPreset
+    {
+        Balanced = 0,       // 均衡
+        Spearhead = 1,      // 锋矢 (1-2-2)
+        BastionWall = 2,    // 铁桶 (2-2-1)
+        CrescentPocket = 3  // 口袋 (2-1-2)
+    }
+
+    public enum GroupRole
+    {
+        FrontlinePressure = 0, // 正面施压
+        LureBait = 1,          // 诱敌拉扯
+        FlankAmbush = 2,       // 侧翼伏击
+        GuardCore = 3,         // 护核防守
+        ObjectiveRoam = 4      // 抢点游走
+    }
+
+    public enum MainTactic
+    {
+        BalancedSkirmish = 0,     // 常规拉锯
+        LureAndAmbush = 1,        // 诱敌包围
+        FocusedAssassination = 2  // 重点击杀
+    }
+
+    public enum PlaybookRole
+    {
+        None = 0,
+        Bait = 1,     // 诱饵
+        Flanker = 2,  // 伏兵
+        Assassin = 3  // 斩首
+    }
+
     public sealed class StanceSpec
     {
         public StanceSlot Slot;
@@ -137,6 +176,7 @@ namespace Valkyrie.Simulation.Units
         public int AirdropsSecured;
         public int SuccessfulRetreats;
         public float CaptureSeconds;
+        public int TimesInspired;
     }
 
     public sealed class UnitState
@@ -151,6 +191,22 @@ namespace Valkyrie.Simulation.Units
         public float Energy;
         public float MaxEnergy;
         public float EffectiveCautionThreshold;
+
+        // Emotion gauge (0..100) & single-button Inspire + temporary Shield (D-006)
+        public float Emotion;
+        public bool EmotionReadyNotified;
+        public float LastCombatActivityTime = -99f;
+        public float InspiredTimer;
+        public float Shield;
+        public float ShieldTimer;
+        public float AmbushExposedTimer;
+        public int LastCrossfireTierNotified;
+
+        // Pre-match / Tactical Pause formation, group & playbook role (D-006)
+        public FormationRow FormationRow = FormationRow.Mid;
+        public int TacticalGroupId; // 0 = Group A (主力组), 1 = Group B (机动组)
+        public PlaybookRole ActivePlaybookRole = PlaybookRole.None;
+        public bool SuppressFireForAmbush;
 
         public bool IsAlive;
         public float RespawnTimer;
@@ -216,17 +272,21 @@ namespace Valkyrie.Simulation.Units
         public float EnergyPercent => MaxEnergy > 0f ? (Energy / MaxEnergy) * 100f : 0f;
         public bool IsBelowCaution => EnergyPercent < EffectiveCautionThreshold;
         public bool IsInCombat(float now) => (now - LastDamagedTime) < 4.5f;
+        public bool IsActivelyFighting(float now, float grace = 3.5f) => (now - LastCombatActivityTime) < grace || (now - LastDamagedTime) < grace;
         public bool IsDodging => DodgeEvasionTimer > 0f;
+        public bool IsInspired => InspiredTimer > 0f;
+        public bool IsEmotionFull => Emotion >= 99.9f;
 
         public StanceSpec GetActiveStanceSpec() => Spec.GetStance(ActiveStance);
 
-        public bool CanCastSkill(int skillIndex, float energyCost)
+        public bool CanCastSkill(int skillIndex, float energyCost, float costMultiplier = 1f)
         {
             if (!IsAlive || EmpSilencedTimer > 0f) return false;
             if (skillIndex < 0 || skillIndex >= SkillCooldowns.Length) return false;
             if (SkillCooldowns[skillIndex] > 0f) return false;
             if (OverdriveTimer > 0f) return true;
-            return Energy > energyCost + 6f;
+            float effectiveCost = energyCost * costMultiplier;
+            return Energy > effectiveCost + 6f;
         }
     }
 

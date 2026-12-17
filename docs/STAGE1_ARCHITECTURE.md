@@ -1,7 +1,7 @@
 # 阶段一：Unity 3D 灰盒验证 — 技术架构与实施规划
 
-> 基线策划：[docs/GDD.md](GDD.md)（v1.1）  
-> 决策与细调：[docs/DECISIONS.md](DECISIONS.md)
+> 基线策划：[docs/GDD.md](GDD.md)（v1.2）  
+> 决策与细调：[docs/DECISIONS.md](DECISIONS.md)（D-001～D-006）
 
 ---
 
@@ -12,11 +12,12 @@
 1. **1 张可玩单战区双点白盒地图**：包含进攻方/防守方出生与固定维修点、A/B 核心据点、咽喉口、制高点、侧翼通道、中立空投区、预设掩体槽位（Cover Slots）及指挥障碍生成槽（Barrier Slots）。
 2. **5 名代表五大设计方向的原型机娘**（强袭 / 游击 / 堡垒 / 支援 / 指挥），默认支持 **5v5 满编上场及自由配队**（对应 HUD 底部 5 张状态卡，细调见 [DECISIONS.md#D-005](DECISIONS.md)）。
 3. **完整跑通核心循环**：
-   - 唯一能量条（伤害 + 技能 + 推进共用、动态警戒线、维修回补、归零出局扣进攻方兵力值）。
-   - Utility AI 自主决策、动作粘性滞后、性格标签差异、自主触发技能与归因事件日志/简易气泡。
-   - 双层正交纯战术指令（全局：战略焦点 + 空投优先 + 3 选 1 协同方针 + 4 档进退节奏 + 共享部署槽；单兵：2 通用 + 2 专属持续态）及三层优先级与自动回弹。
-   - 3D 表现分离（胶囊体 + 朝向指示、NavMesh 槽位移动、高台跃迁曲线、插槽能量墙 + `NavMeshObstacle`）。
-   - OB 导播镜头（45°–60° 默认斜俯视 + `Tab` 全息战术俯视层 + `0.5x` 缓速 / 自由旋转战术暂停）与“高频直露、低频折叠”的极简灰盒 HUD。
+   - 唯一能量条（伤害 + 技能 + 推进共用、临时护盾优先吸收、动态警戒线、维修回补、归零出局扣进攻方兵力值）与**情绪值（`0–100` 三段式充能/缓冲/衰减）+ 单按钮【激励】**。
+   - **道具卡牌化与随机空投**（开局自选 `1–2` 张，手牌上限 `4` 张；4 张首批规则卡 `应急屏障 / EMP干扰雷 / 烟幕阻断弹 / 应急能源包`；随机点位空投发放新卡或触发 `全队过载 / 战区疾行` Buff）。
+   - **战前战术板 + 局中战术暂停**（阵营/5v5 选人、阵型预设与 3 排、A/B 战术分组及 5 种职责、主战术 3 选 1、重点集火、对位盯防）。
+   - 响应式 Utility AI（`0.35s` 周期 + 即时威胁重算、近战贴身突击、喷射闪避、安全避险撤退）+ **小队战术导演 `SquadPlaybookDirector`**（`诱敌包围` 3 阶段与 `重点击杀`）+ **交叉火力围殴倍率**。
+   - 3D 表现分离（胶囊体 + 朝向/光刃指示、NavMesh 槽位移动、高台跃迁曲线、插槽能量墙 + `NavMeshObstacle`、烟幕球、激励/重点集火光环、卡牌地面预览圈）。
+   - OB 导播镜头（45°–60° 默认斜俯视 + `Tab` 全息战术俯视层 + 卡牌瞄准自动 `0.4x` 缓速 + 自由旋转 `Space` 战术暂停）与精简高响应 HUD（5 张机娘情绪卡 + 4 槽道具手牌区 + 右下控制区）。
 4. **数值可调与自动化验证**：核心参数配置化（ScriptableObject / JSON），配套 EditMode 单元测试验证关键机制，支持压测 GDD §8.2 四大核心数值区间。
 
 ---
@@ -42,43 +43,34 @@ ValkyrieUnity/
     ├── _Project/
 │   ├── Scripts/
 │   │   ├── Simulation/                 # [Valkyrie.Simulation.asmdef] 纯 C#，零 UnityEngine 依赖
-│   │   │   ├── Core/                   # SimWorld, SimClock, SimEventBus, DeterministicRng
-│   │   │   ├── Map/                    # TacticalGraph, TacticalNode, TacticalEdge, CoverSlot, BarrierSlot
-│   │   │   ├── Units/                  # UnitSpec, UnitState, ArchetypeTag, PersonalityTag, SkillSpec
-│   │   │   ├── Commands/               # GlobalCommandState, UnitStance, CommandPriorityResolver, DeploymentSlots
-│   │   │   ├── AI/                     # UtilityBrain, ActionCandidate, ActionScorers, SynergyCoordinator
-│   │   │   ├── Combat/                 # CombatFormula, DamageContext, StatusEffect, AirdropSystem
-│   │   │   └── Match/                  # MatchDirector, CapturePointState, TicketSystem, MatchStats
+│   │   │   ├── Core/                   # SimBalanceConfig, SimEvents, SimMath, TacticalCardSystem
+│   │   │   ├── Map/                    # TacticalGraph (含烟幕/高度/屏障/槽位), GreyboxSector01MapFactory
+│   │   │   ├── Units/                  # UnitModels (UnitSpec, UnitState 含情绪/护盾/排位/分组, PrototypeRosterFactory)
+│   │   │   ├── Commands/               # CommandSystem (TeamCommandState 含手牌/Buff/主战术/盯防/集火, CommandPriorityResolver)
+│   │   │   ├── AI/                     # UtilityBrain, OpponentCoachAI, TacticalPlaybookSystem (SquadPlaybookDirector)
+│   │   │   ├── Combat/                 # CombatAndAirdrop (CombatResolver 含交叉火力/护盾, AirdropSystem)
+│   │   │   └── Match/                  # SimWorld (确定性主循环、情绪激励、打牌、Buff、Coach 用卡)
 │   │   │
-│   │   ├── UnityBridge/                # [Valkyrie.UnityBridge.asmdef] 依赖 Simulation + UnityEngine + AI.Navigation
-│   │   │   ├── Bootstrap/              # MatchRunner, GreyboxMatchConfig, PrototypeRosterFactory
-│   │   │   ├── Config/                 # ScriptableObject 配置桥接（映射到 Simulation 数据结构）
-│   │   │   ├── Map/                    # TacticalNodeAuthoring, CoverSlotAuthoring, BarrierSlotView, ArenaRegistry
-│   │   │   ├── Units/                  # UnitActorView, SlotNavMover, JumpArcController, SimpleEnergyWorldBar
-│   │   │   ├── Camera/                 # OBCameraController, TacticalLayerOverlay, TimeScaleController
-│   │   │   └── Debug/                  # TacticalGraphGizmoRenderer, CombatBeamDebugView, ReasonBubbleView
+│   │   ├── UnityBridge/                # [Valkyrie.UnityBridge.asmdef] 依赖 Simulation + UnityEngine + InputSystem + uGUI
+│   │   │   ├── Bootstrap/              # GreyboxMatchRunner (战前预览/开战、激励、卡牌瞄准与0.4x缓速、战术暂停)
+│   │   │   ├── Core/                   # SimConversions, GreyboxMaterialUtil (URP安全材质与CJK字体)
+│   │   │   ├── Map/                    # GreyboxArenaRuntime (白盒地形、NavMesh、烟幕球、动态空投光柱、屏障高亮)
+│   │   │   ├── Units/                  # UnitActorView (胶囊体、3D能量/护盾/情绪条、激励/集火光环、拾取触发器)
+│   │   │   ├── Camera/                 # OBCameraController (45-60°OB视角、Tab战术层、卡牌瞄准输入拦截)
+│   │   │   └── Debug/                  # CombatVfxView (弹道、近战弧光、闪避拖尾、波纹爆发、预览圈/伏击圈/盯防连线)
 │   │   │
-│   │   ├── UI/                         # [Valkyrie.UI.asmdef] 依赖 Simulation + UnityBridge + uGUI
-│   │   │   ├── TopBarHud.cs            # A/B 占领进度、兵力值、计时、战略焦点直点、动态空投开关
-│   │   │   ├── UnitCardStrip.cs        # 底部 5 张折叠机娘卡（快捷键 1–5 弹出 4 选 1 菜单）
-│   │   │   ├── GlobalTacticsPanel.cs   # 3 选 1 协同方针、4 档节奏滑块、部署槽、暂停/0.5x/1x/1.5x
-│   │   │   └── MatchSummaryPanel.cs    # 灰盒复盘数据面板（耗能输出/空投/占点/保票统计）
+│   │   ├── UI/                         # [Valkyrie.UI.asmdef] 依赖 Simulation + UnityBridge + InputSystem + uGUI
+│   │   │   └── GreyboxHudController.cs # 顶栏、5张情绪卡、4槽拖拽手牌、右下控制、战前战术板、战术暂停面板、结算面板
 │   │   │
 │   │   └── Editor/                     # [Valkyrie.Editor.asmdef]
-│   │       └── GreyboxArenaBuilder.cs  # 一键生成单战区双点 3D 灰盒场景、NavMesh 与节点图配置
+│   │       └── GreyboxSceneBuilder.cs  # 一键生成单战区双点 3D 灰盒场景与 180s 无头平衡报告
 │   │
-│   ├── Configs/                        # ScriptableObject 数值资产（原型角色、技能、全局规则）
-│   ├── Prefabs/                        # 灰盒胶囊体、障碍墙、空投箱、据点圈、HUD 预制体
-│   ├── Materials/                      # 低饱和度灰白场景材质 + 高饱和度阵营/投影材质
 │   └── Scenes/
 │       └── Greybox_Sector01.unity      # 阶段一主验证场景
 │
 └── Tests/
     └── EditMode/                       # [Valkyrie.Tests.EditMode.asmdef] 纯逻辑自动化测试
-        ├── CombatFormulaTests.cs
-        ├── CommandPriorityTests.cs
-        ├── UtilityBrainTests.cs
-        └── MatchFlowTests.cs
+        └── SimulationCoreTests.cs      # 20 项 EditMode 单元测试（含 D-004～D-006 全部核心机制）
 ```
 
 ---
@@ -87,8 +79,8 @@ ValkyrieUnity/
 
 ### 4.1 确定性模拟核心（`Valkyrie.Simulation`）
 
-- **固定步长驱动**：`SimWorld.Tick(float dt)` 建议采用 `10 Hz` 或 `20 Hz` 逻辑步进（`dt = 0.05s`），由 Unity 层按当前 `TimeScale`（`0x / 0.5x / 1x / 1.5x`）累积推进；Utility AI 决策默认 `1 Hz`（每 `1.0s` 评估一次，状态突变如受控/跌破警戒线/切换紧急撤退时支持立即重算）。
-- **事件驱动表现层**：`SimWorld` 对外发布结构化事件（`UnitMovedToSlot`、`ShotFired`、`SkillTriggered(reason)`、`BarrierSpawned/Destroyed`、`UnitEjected`、`AirdropWarned/Dropped/Picked`、`TempoAutoReverted`），Unity 层仅订阅事件播放表现与刷新 HUD。
+- **固定步长驱动**：`SimWorld.Tick(float dt)` 采用 `20 Hz` 逻辑步进（`dt = 0.05s`），由 Unity 层按有效倍率（`0x / 0.4x(瞄准卡牌) / 0.5x / 1x / 1.5x / 2x`）累积推进；Utility AI 决策周期为 **`0.35s`**（受集火、跌破警戒线、触发激励、打牌或剧本收口时支持立即重算）。
+- **事件驱动表现层**：`SimWorld` 对外发布结构化事件（`ShotFired`、`MeleeSlash`、`UnitDodged`、`SkillTriggered`、`UnitMovedSlot`、`BarrierSpawned/Destroyed`、`SmokeDeployed`、`AirdropWarned/Spawned/Picked/Delivered`、`EmotionReady`、`UnitInspired`、`CardDealt`、`CardPlayed`、`TeamBuffApplied`、`PlaybookPhaseChanged`、`CrossfireTriggered`、`TempoAutoReverted`、`SynergyWindowTriggered`、`PointOwnerChanged`、`UnitEjected/Respawned`、`MatchEnded`、`ReasonBubble`），Unity 层仅订阅事件播放表现与刷新 HUD。
 
 ### 4.2 战术节点网络（GDD §2.2 & §6.2–6.3）
 
@@ -109,26 +101,28 @@ ValkyrieUnity/
 | **Valk-04 长弓** | 支援 | 谨慎型 | `高台反甲` / `贴队护卫` | 制高点穿甲狙击 + 视野标定（提供破甲/命中增益） |
 | **Valk-05 调度者** | 指挥 | 冷静型 | `地形切割` / `协同增幅` | 咽喉能量屏障（低耗高频、带场上上限与耐久）+ 团队加速/集火标记 |
 
-### 4.4 双层控制与优先级结算（GDD §5）
+### 4.4 战前/暂停编排、卡牌与情绪激励（D-006）
 
-- **全局状态**：
-  - `StrategicFocus`：`FocusA | FocusB | SplitPush` + 动态覆盖 `AirdropPriority`（空投落地被拾取或消失后自动回弹）。
-  - `SynergyPolicy`：`ProtectCore | SyncBurst | AmbushPocket`（切入窗口触发 3–6 秒临时协同权重覆写）。
-  - `TempoLevel`：`1: EmergencyRetreat | 2: ProbeRegroup | 3: NormalSkirmish | 4: FullPush`
-    - 档位 `1`：全员脱战并回能至安全线后自动转 `2`；
-    - 档位 `4`：持续 `15–20s` 或据点易手/局部清敌后自动回落 `3`。
-  - `DeploymentSlots`：默认上限 `3` 点并随时间回复；温和切换（`2 ↔ 3`）仅走短 CD（`3–5s`），极端档位（`1 / 4`）与高频切换协同方针消耗部署槽。
-- **三层防冲突规则**：
-  1. `EmergencyRetreat` 强制覆写全队目标为维修点撤退（除非玩家在撤退期间二次点击某机娘卡片开启“留守断后”覆写）。
-  2. 单位启用带 `IsDetached = true` 的专属指令（如 `空投专抢`、`后排猎杀`）时，在 `FocusA/B` 与 `ProbeRegroup` 下不受主力聚拢约束，并在状态卡显示“独立行动中”。
-  3. 非脱队单位在 `SyncBurst` 窗口开启或 `AmbushPocket` 收口瞬间，由协同协议短暂接管目标权重 `3–6s`。
+- **战前与战术暂停配置**（存储于 `TeamCommandState` 与 `UnitState`，支持 `Space` 暂停即时修改）：
+  - `MainTactic`：`BalancedSkirmish | LureAndAmbush | FocusedAssassination`（自动同步映射底层 `SynergyPolicy` 并重置导演状态）。
+  - `FormationPreset` 与 `FormationRow`（`Front / Mid / Back`）：控制 `TacticalGraph.ReserveSlot` 前后排偏好及轻量攻防修正。
+  - `TacticalGroupId`（`0 = A 主力组`，`1 = B 机动组`）与 `GroupRole`（`FrontlinePressure | LureBait | FlankAmbush | GuardCore | ObjectiveRoam`）。
+  - `PriorityTargetUnitId`（重点集火目标）与 `MarkingTargets[5]`（对位盯防目标，阵亡/回修/低能自动兜底回落）。
+- **道具卡牌与团队 Buff**：
+  - `CardHand`（上限 `4` 张，开局自选 `1–2` 张），通过 `SimWorld.TryPlayCard(...)` 结算 `EmergencyBarrier`、`EmpGrenade`、`SmokeScreen`、`EnergyBattery`。
+  - 随机点位空投通过 `HandleCardOrBuffAirdropPickup` 按 `AirdropCardChance`（`0.65`）发卡（满手牌溢流转为全队回能/情绪）或触发 `TeamOverload` / `BattlefieldHaste`。
+- **情绪值与单按钮激励**：
+  - `UnitState.Emotion`（`0–100`）按三段式更新（`1.35s` 内交火上升、`1.35s–3.5s` 缓冲、`> 3.5s` 缓慢衰减）；满值时由 `SimWorld.TryInspireUnit(...)` 触发单一【激励】并根据当前定位/状态自动附带护盾、脉冲或短时免耗能过载。
+- **保留兼容的三层防冲突规则**：`TeamCommandState` 仍保留 `StrategicFocus`（含动态 `AirdropPriority`）、`TempoLevel`（含自动回弹与 `EmergencyRetreat` 兜底）、`DeploymentSlots` 与 `CommandPriorityResolver` 三层优先级，确保 16 项旧单测与兜底紧急撤退稳定运行。
 
-### 4.5 Utility AI 与空间交火公式（GDD §6.1–6.2）
+### 4.5 Utility AI、小队战术导演与空间交火公式（GDD §6.1–6.2）
 
-- **效用打分**：`Score = BaseSituation + PersonalityMod + GlobalStrategyWeight + UnitStanceMod + HysteresisBonus`
-- **动态能量警戒线**：`EffectiveCaution = Clamp(Base30% + StanceOffset + TempoOffset + PersonalityOffset, 5%, 85%)`；能量低于警戒线时自动屏蔽高耗能主动技能，抬高寻找掩体与撤回维修点评分。
+- **效用打分**：`Score = BaseSituation + PersonalityMod + GlobalAndPlaybookWeight + FormationGroupMarkFocusMod + HysteresisBonus`
+- **小队战术导演（`SquadPlaybookDirector`）**：驱动 `LureAndAmbush`（`Setup → Pull → Spring`，含超时自动转 `FallbackPush`）与 `FocusedAssassination`（`2+` 友军可达时触发同步斩首窗口）。
+- **交叉火力与近战/烟幕**：复用 `RecentAttackerMask` 统计 `1.5s` 窗口内不同攻击者数（2 人 `+16%` 增伤 / 闪避 `×0.72`；3+ 人 `+32%` 增伤 / 闪避 `×0.50` / 掩体减伤失效）；`TacticalNode.SmokeTimer > 0` 时切断进出及穿越该节点的远程 `HasLineOfSight`；`FindClosestNodeId` 引入 Y 轴高度差惩罚防止地面单位近战误吸附高台节点。
+- **动态能量警戒线**：`EffectiveCaution = Clamp(Base36% + StanceOffset + FormationOffset + TempoOffset + PersonalityOffset + InspireOffset, 8%, 80%)`。
 - **空间伤害公式**：
-  `EffectiveDamage = BasePower × RangeFalloff × TerrainMod × MobilityEvasionMod × ArmorPenMod`
+  `EffectiveDamage = BasePower × RangeFalloff × TerrainMod × MobilityEvasionMod × ArmorPenMod × BuffAndCrossfireMult`
 
 ---
 

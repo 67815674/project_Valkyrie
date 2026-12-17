@@ -91,6 +91,8 @@ namespace Valkyrie.Simulation.Map
         public SimVec3 Position;
         public float Elevation;
         public float Radius;
+        public float SmokeTimer;
+        public bool IsSmoked => SmokeTimer > 0f;
         public readonly List<CoverSlot> Slots = new List<CoverSlot>();
     }
 
@@ -203,6 +205,13 @@ namespace Valkyrie.Simulation.Map
         {
             if (fromNodeId == toNodeId) return true;
 
+            var a = GetNode(fromNodeId);
+            var b = GetNode(toNodeId);
+            if (a == null || b == null) return false;
+
+            // Smoke Screen blocks ranged LOS entering or leaving a smoked node (close same-node combat unaffected)
+            if (a.IsSmoked || b.IsSmoked) return false;
+
             // Direct edge check first
             for (int i = 0; i < Edges.Count; i++)
             {
@@ -215,15 +224,24 @@ namespace Valkyrie.Simulation.Map
                 }
             }
 
-            // Non-adjacent nodes: check distance + high ground sightlines + barrier segment intersection
-            var a = GetNode(fromNodeId);
-            var b = GetNode(toNodeId);
-            if (a == null || b == null) return false;
-
             // Flank corridors are visually isolated from non-adjacent mainline nodes
             if (a.Type == NodeType.Flank || b.Type == NodeType.Flank) return false;
             // Repair stations are shielded behind spawn cover
             if (a.Type == NodeType.RepairStation || b.Type == NodeType.RepairStation) return false;
+
+            float maxElev = Math.Max(a.Elevation, b.Elevation);
+
+            // Check if any intermediate smoked node blocks the sight segment
+            for (int i = 0; i < Nodes.Count; i++)
+            {
+                var n = Nodes[i];
+                if (!n.IsSmoked || n.NodeId == fromNodeId || n.NodeId == toNodeId) continue;
+                if (SegmentPassesNearPointXZ(a.Position, b.Position, n.Position, n.Radius * 0.85f)
+                    && maxElev < n.Elevation + 4.5f)
+                {
+                    return false;
+                }
+            }
 
             // Check if any active barrier intersects the 2D sight segment
             for (int i = 0; i < Barriers.Count; i++)
@@ -233,7 +251,6 @@ namespace Valkyrie.Simulation.Map
                 if (SegmentPassesNearPointXZ(a.Position, b.Position, bar.Center, bar.Width * 0.55f))
                 {
                     // High ground (e.g. 4.0m) can shoot over ground-level barriers (3.6m)
-                    float maxElev = Math.Max(a.Elevation, b.Elevation);
                     if (maxElev < bar.Center.Y + bar.Height)
                     {
                         return false;
@@ -379,11 +396,12 @@ namespace Valkyrie.Simulation.Map
             return true;
         }
 
-        public CoverSlot ReserveSlot(int nodeId, int unitId, SimVec3 preferredThreatDir, int excludeSlotId = -1)
+        public CoverSlot ReserveSlot(int nodeId, int unitId, SimVec3 preferredThreatDir, int excludeSlotId = -1, int formationRow = 1)
         {
             var node = GetNode(nodeId);
             if (node == null || node.Slots.Count == 0) return null;
 
+            SimVec3 threatFlat = preferredThreatDir.FlatNormalized;
             CoverSlot best = null;
             float bestScore = float.NegativeInfinity;
             for (int i = 0; i < node.Slots.Count; i++)
@@ -392,9 +410,16 @@ namespace Valkyrie.Simulation.Map
                 if (slot.OccupantUnitId >= 0 && slot.OccupantUnitId != unitId) continue;
                 if (slot.SlotId == excludeSlotId && node.Slots.Count > 1) continue;
 
-                float alignment = SimVec3.Dot(slot.CoverFacing, preferredThreatDir.FlatNormalized);
+                float alignment = SimVec3.Dot(slot.CoverFacing, threatFlat);
                 float score = slot.CoverReduction * 2.4f + alignment;
                 if (slot.OccupantUnitId == unitId) score += 0.25f;
+
+                // Formation row depth bias: 0 = Front (closer to threat), 2 = Back (further from threat)
+                if (formationRow == 0 || formationRow == 2)
+                {
+                    float depth = SimVec3.Dot((slot.Position - node.Position).FlatNormalized, threatFlat);
+                    score += formationRow == 0 ? depth * 1.35f : -depth * 1.35f;
+                }
 
                 if (score > bestScore)
                 {
@@ -406,6 +431,40 @@ namespace Valkyrie.Simulation.Map
             if (best != null)
             {
                 best.OccupantUnitId = unitId;
+            }
+            return best;
+        }
+
+        public BarrierSlot FindNearestAvailableBarrier(SimVec3 pos, float maxDistance = float.PositiveInfinity)
+        {
+            BarrierSlot best = null;
+            float bestDist = maxDistance;
+            for (int i = 0; i < Barriers.Count; i++)
+            {
+                var b = Barriers[i];
+                if (b.IsActive) continue;
+                float d = SimVec3.FlatDistance(pos, b.Center);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = b;
+                }
+            }
+            return best;
+        }
+
+        public TacticalNode FindClosestNode(SimVec3 pos)
+        {
+            TacticalNode best = null;
+            float bestDist = float.PositiveInfinity;
+            for (int i = 0; i < Nodes.Count; i++)
+            {
+                float d = SimVec3.FlatDistance(pos, Nodes[i].Position);
+                if (d < bestDist)
+                {
+                    bestDist = d;
+                    best = Nodes[i];
+                }
             }
             return best;
         }

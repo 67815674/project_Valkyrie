@@ -84,7 +84,10 @@ namespace Valkyrie.UnityBridge.CameraRig
             var kb = Keyboard.current;
             var mouse = Mouse.current;
 
-            if (kb != null)
+            bool preMatch = _runner != null && _runner.IsPreMatchOpen;
+            bool aimingCard = _runner != null && _runner.IsAimingCard;
+
+            if (kb != null && !preMatch)
             {
                 // Tab: Toggle Layer 2 Holographic Tactical View
                 if (kb.tabKey.wasPressedThisFrame)
@@ -95,11 +98,11 @@ namespace Valkyrie.UnityBridge.CameraRig
                 // Space: Toggle Tactical Pause (camera remains freely movable!)
                 if (kb.spaceKey.wasPressedThisFrame && _runner != null)
                 {
-                    _runner.TogglePause();
+                    _runner.ToggleTacticalPause();
                 }
 
                 // Q: Toggle 0.5x bullet-time slow-mo
-                if (kb.qKey.wasPressedThisFrame && _runner != null)
+                if (kb.qKey.wasPressedThisFrame && _runner != null && !aimingCard)
                 {
                     _runner.ToggleSlowMo();
                 }
@@ -120,9 +123,25 @@ namespace Valkyrie.UnityBridge.CameraRig
                 }
             }
 
-            if (mouse != null)
+            if (mouse != null && !preMatch)
             {
                 bool pointerOverUi = EventSystem.current != null && EventSystem.current.IsPointerOverGameObject();
+                Vector2 mousePos = mouse.position.ReadValue();
+
+                if (aimingCard && _runner != null)
+                {
+                    if (mouse.rightButton.wasPressedThisFrame)
+                    {
+                        _runner.CancelCardSelection();
+                        return;
+                    }
+                    _runner.UpdateCardAimHover(mousePos, pointerOverUi);
+                    if (mouse.leftButton.wasPressedThisFrame && !pointerOverUi)
+                    {
+                        _runner.TryPlaySelectedCardAtScreenPos(mousePos);
+                        return;
+                    }
+                }
 
                 // Zoom with scroll wheel
                 if (!pointerOverUi)
@@ -139,7 +158,7 @@ namespace Valkyrie.UnityBridge.CameraRig
                 Vector2 delta = mouse.delta.ReadValue();
 
                 // Right mouse drag: free orbit yaw & pitch (works even while paused!)
-                if (mouse.rightButton.isPressed && !pointerOverUi)
+                if (mouse.rightButton.isPressed && !pointerOverUi && !aimingCard)
                 {
                     _yaw += delta.x * OrbitSpeed;
                     if (!IsTacticalMode)
@@ -159,7 +178,7 @@ namespace Valkyrie.UnityBridge.CameraRig
                 }
 
                 // Left click on 3D Arena Point A / Point B / Airdrop switches Strategic Focus directly (GDD §7.2)
-                if (mouse.leftButton.wasPressedThisFrame && !pointerOverUi && _runner != null && _camera != null)
+                if (mouse.leftButton.wasPressedThisFrame && !pointerOverUi && !aimingCard && _runner != null && _camera != null)
                 {
                     TryHandleArenaClick(mouse.position.ReadValue());
                 }

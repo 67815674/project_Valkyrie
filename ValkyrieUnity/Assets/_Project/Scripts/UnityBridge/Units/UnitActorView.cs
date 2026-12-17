@@ -19,22 +19,30 @@ namespace Valkyrie.UnityBridge.Units
         private Renderer _bodyRenderer;
         private Color _baseBodyColor;
         private GameObject _siegeRing;
+        private GameObject _inspireRing;
+        private Renderer _inspireRingRenderer;
+        private GameObject _priorityRing;
         private GameObject _carriedCrate;
+        private Collider _pickCollider;
         private NavMeshAgent _navAgent;
 
         private Transform _energyBarRoot;
         private Transform _energyFillBar;
         private Renderer _energyFillRenderer;
+        private Transform _shieldFillBar;
+        private Transform _emotionFillBar;
+        private Renderer _emotionFillRenderer;
         private Transform _cautionTick;
 
         public string ActiveBubbleText { get; private set; }
         public float BubbleExpireTime { get; private set; }
-        public Vector3 OverheadWorldPos => transform.position + Vector3.up * 2.45f;
+        public Vector3 OverheadWorldPos => transform.position + Vector3.up * 2.55f;
 
         private Vector3 _lastVisualPos;
         private bool _wasAlive = true;
         private float _meleeLungeTimer;
         private float _dodgeFlashTimer;
+        private float _inspireFlashTimer;
         private float _hoverPhase;
 
         public void Initialize(UnitState state)
@@ -53,7 +61,13 @@ namespace Valkyrie.UnityBridge.Units
             var capsule = GameObject.CreatePrimitive(PrimitiveType.Capsule);
             capsule.name = "CapsuleMesh";
             capsule.transform.SetParent(_bodyPivot, false);
-            Destroy(capsule.GetComponent<Collider>());
+            var col = capsule.GetComponent<CapsuleCollider>();
+            if (col != null)
+            {
+                col.isTrigger = true;
+                col.radius = 0.85f; // Generous click target for single-unit tactical cards
+                _pickCollider = col;
+            }
 
             Color teamTint = state.Team == TeamSide.Attacker
                 ? new Color(0.18f, 0.56f, 0.98f)
@@ -103,6 +117,27 @@ namespace Valkyrie.UnityBridge.Units
             Destroy(_siegeRing.GetComponent<Collider>());
             _siegeRing.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(1f, 0.72f, 0.15f, 0.55f));
             _siegeRing.SetActive(false);
+
+            // Emotion-full / Inspired golden glow ring (D-006)
+            _inspireRing = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            _inspireRing.name = "InspireIndicator";
+            _inspireRing.transform.SetParent(transform, false);
+            _inspireRing.transform.localPosition = new Vector3(0f, 0.08f, 0f);
+            _inspireRing.transform.localScale = new Vector3(2.4f, 0.04f, 2.4f);
+            Destroy(_inspireRing.GetComponent<Collider>());
+            _inspireRingRenderer = _inspireRing.GetComponent<Renderer>();
+            _inspireRingRenderer.sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(1.0f, 0.86f, 0.16f, 0.72f));
+            _inspireRing.SetActive(false);
+
+            // Priority Focus Target red marker ring (D-006)
+            _priorityRing = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+            _priorityRing.name = "PriorityTargetRing";
+            _priorityRing.transform.SetParent(transform, false);
+            _priorityRing.transform.localPosition = new Vector3(0f, 0.12f, 0f);
+            _priorityRing.transform.localScale = new Vector3(2.75f, 0.04f, 2.75f);
+            Destroy(_priorityRing.GetComponent<Collider>());
+            _priorityRing.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(1.0f, 0.16f, 0.16f, 0.65f));
+            _priorityRing.SetActive(false);
 
             // Carried airdrop crate indicator
             _carriedCrate = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -157,6 +192,36 @@ namespace Valkyrie.UnityBridge.Units
             Destroy(tick.GetComponent<Collider>());
             tick.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(1.0f, 0.90f, 0.12f, 1.0f));
             _cautionTick = tick.transform;
+
+            // Temporary Shield overlay sliver above energy bar
+            var shield = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            shield.name = "ShieldFill";
+            shield.transform.SetParent(_energyBarRoot, false);
+            shield.transform.localPosition = new Vector3(0f, 0.11f, -0.02f);
+            shield.transform.localScale = new Vector3(0.01f, 0.07f, 1f);
+            Destroy(shield.GetComponent<Collider>());
+            shield.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(0.76f, 0.96f, 1.0f, 0.95f));
+            _shieldFillBar = shield.transform;
+            shield.SetActive(false);
+
+            // Floating 3D Emotion Bar directly underneath Energy Bar (D-006)
+            var emoBg = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            emoBg.name = "EmotionBg";
+            emoBg.transform.SetParent(_energyBarRoot, false);
+            emoBg.transform.localPosition = new Vector3(0f, -0.17f, 0f);
+            emoBg.transform.localScale = new Vector3(1.85f, 0.10f, 1f);
+            Destroy(emoBg.GetComponent<Collider>());
+            emoBg.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(0.08f, 0.08f, 0.10f, 0.85f));
+
+            var emoFill = GameObject.CreatePrimitive(PrimitiveType.Quad);
+            emoFill.name = "EmotionFill";
+            emoFill.transform.SetParent(_energyBarRoot, false);
+            emoFill.transform.localPosition = new Vector3(-0.89f, -0.17f, -0.01f);
+            emoFill.transform.localScale = new Vector3(0.01f, 0.07f, 1f);
+            Destroy(emoFill.GetComponent<Collider>());
+            _emotionFillBar = emoFill.transform;
+            _emotionFillRenderer = emoFill.GetComponent<Renderer>();
+            _emotionFillRenderer.sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(1.0f, 0.66f, 0.14f, 0.95f));
         }
 
         public void ShowReasonBubble(string text, float duration = 2.6f)
@@ -175,13 +240,24 @@ namespace Valkyrie.UnityBridge.Units
             _dodgeFlashTimer = 0.45f;
         }
 
-        public void Sync(UnitState state, Camera mainCam, float visualDt)
+        public void TriggerInspireFlash()
+        {
+            _inspireFlashTimer = 0.85f;
+        }
+
+        public void Sync(UnitState state, Camera mainCam, float visualDt, bool isPriorityTarget = false)
         {
             if (state.IsAlive != _wasAlive)
             {
                 _wasAlive = state.IsAlive;
                 _bodyPivot.gameObject.SetActive(state.IsAlive);
                 _energyBarRoot.gameObject.SetActive(state.IsAlive);
+                if (_pickCollider != null) _pickCollider.enabled = state.IsAlive;
+                if (!state.IsAlive)
+                {
+                    if (_inspireRing != null) _inspireRing.SetActive(false);
+                    if (_priorityRing != null) _priorityRing.SetActive(false);
+                }
                 if (state.IsAlive)
                 {
                     Vector3 respawnPos = state.Position.ToUnity();
@@ -198,6 +274,7 @@ namespace Valkyrie.UnityBridge.Units
 
             if (_meleeLungeTimer > 0f) _meleeLungeTimer = Mathf.Max(0f, _meleeLungeTimer - visualDt);
             if (_dodgeFlashTimer > 0f) _dodgeFlashTimer = Mathf.Max(0f, _dodgeFlashTimer - visualDt);
+            if (_inspireFlashTimer > 0f) _inspireFlashTimer = Mathf.Max(0f, _inspireFlashTimer - Time.unscaledDeltaTime);
 
             Vector3 logicPos = state.Position.ToUnity();
             bool directAgileMove = state.IsLeaping || state.IsDodging || state.IsClosingForMelee || state.IsRetreating;
@@ -253,15 +330,48 @@ namespace Valkyrie.UnityBridge.Units
             float rollTilt = Mathf.Clamp(-localVel.x * 3.2f, -26f, 26f);
             _bodyPivot.localRotation = Quaternion.Slerp(_bodyPivot.localRotation, Quaternion.Euler(pitchTilt, 0f, rollTilt), Mathf.Clamp01(visualDt * 14f));
 
-            // Bright cyan flash during active Jet-Dodge for visual readability
-            Color bodyCol = _dodgeFlashTimer > 0f
-                ? Color.Lerp(_baseBodyColor, new Color(0.82f, 0.98f, 1.0f), _dodgeFlashTimer / 0.45f)
-                : _baseBodyColor;
+            // Bright cyan flash during active Jet-Dodge / gold tint when Inspired
+            Color bodyCol = _baseBodyColor;
+            if (state.IsInspired)
+            {
+                float glow = 0.25f + 0.15f * Mathf.Sin(Time.unscaledTime * 8f);
+                bodyCol = Color.Lerp(bodyCol, new Color(1.0f, 0.88f, 0.24f), glow);
+            }
+            if (_inspireFlashTimer > 0f)
+            {
+                bodyCol = Color.Lerp(bodyCol, new Color(1.0f, 0.96f, 0.55f), _inspireFlashTimer / 0.85f);
+            }
+            if (_dodgeFlashTimer > 0f)
+            {
+                bodyCol = Color.Lerp(bodyCol, new Color(0.82f, 0.98f, 1.0f), _dodgeFlashTimer / 0.45f);
+            }
             if (_bodyRenderer.material.HasProperty("_BaseColor")) _bodyRenderer.material.SetColor("_BaseColor", bodyCol);
             if (_bodyRenderer.material.HasProperty("_Color")) _bodyRenderer.material.SetColor("_Color", bodyCol);
 
             _siegeRing.SetActive(state.IsSieged);
             _carriedCrate.SetActive(state.CarriedAirdrop != AirdropItemType.None);
+
+            // Emotion ready / Inspired ring
+            bool showInspire = state.IsInspired || state.IsEmotionFull;
+            if (_inspireRing.activeSelf != showInspire) _inspireRing.SetActive(showInspire);
+            if (showInspire)
+            {
+                float pulse = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * (state.IsInspired ? 10f : 6f));
+                float scale = state.IsInspired ? (2.65f + pulse * 0.45f) : (2.05f + pulse * 0.28f);
+                _inspireRing.transform.localScale = new Vector3(scale, 0.04f, scale);
+                Color ringCol = state.IsInspired
+                    ? new Color(1.0f, 0.94f, 0.30f, 0.68f + pulse * 0.24f)
+                    : new Color(1.0f, 0.72f, 0.14f, 0.35f + pulse * 0.30f);
+                if (_inspireRingRenderer.material.HasProperty("_BaseColor")) _inspireRingRenderer.material.SetColor("_BaseColor", ringCol);
+                if (_inspireRingRenderer.material.HasProperty("_Color")) _inspireRingRenderer.material.SetColor("_Color", ringCol);
+            }
+
+            if (_priorityRing.activeSelf != isPriorityTarget) _priorityRing.SetActive(isPriorityTarget);
+            if (isPriorityTarget)
+            {
+                float pScale = 2.65f + 0.25f * Mathf.Sin(Time.unscaledTime * 7f);
+                _priorityRing.transform.localScale = new Vector3(pScale, 0.04f, pScale);
+            }
 
             // Floating 3D Energy Bar & Dynamic Caution Tick
             float pct = Mathf.Clamp01(state.EnergyPercent / 100f);
@@ -282,6 +392,28 @@ namespace Valkyrie.UnityBridge.Units
 
             float cautionPct = Mathf.Clamp01(state.EffectiveCautionThreshold / 100f);
             _cautionTick.localPosition = new Vector3(-fullW * 0.5f + fullW * cautionPct, 0f, -0.02f);
+
+            // Shield bar sliver
+            bool hasShield = state.Shield > 0.5f;
+            if (_shieldFillBar.gameObject.activeSelf != hasShield) _shieldFillBar.gameObject.SetActive(hasShield);
+            if (hasShield)
+            {
+                float sPct = Mathf.Clamp01(state.Shield / 40f);
+                _shieldFillBar.localScale = new Vector3(Mathf.Max(0.02f, fullW * sPct), 0.07f, 1f);
+                _shieldFillBar.localPosition = new Vector3(-fullW * 0.5f * (1f - sPct), 0.11f, -0.02f);
+            }
+
+            // Emotion bar fill
+            float emoPct = state.IsInspired ? 1f : Mathf.Clamp01(state.Emotion / 100f);
+            _emotionFillBar.localScale = new Vector3(Mathf.Max(0.01f, fullW * emoPct), 0.07f, 1f);
+            _emotionFillBar.localPosition = new Vector3(-fullW * 0.5f * (1f - emoPct), -0.17f, -0.01f);
+            Color emoCol = state.IsInspired
+                ? new Color(1.0f, 0.98f, 0.45f, 1f)
+                : state.IsEmotionFull
+                    ? Color.Lerp(new Color(1.0f, 0.72f, 0.12f, 1f), new Color(1.0f, 1.0f, 0.72f, 1f), 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 10f))
+                    : new Color(1.0f, 0.56f, 0.16f, 0.95f);
+            if (_emotionFillRenderer.material.HasProperty("_BaseColor")) _emotionFillRenderer.material.SetColor("_BaseColor", emoCol);
+            if (_emotionFillRenderer.material.HasProperty("_Color")) _emotionFillRenderer.material.SetColor("_Color", emoCol);
 
             if (mainCam != null)
             {

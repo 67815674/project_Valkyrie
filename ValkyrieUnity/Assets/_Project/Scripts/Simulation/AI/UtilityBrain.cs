@@ -208,10 +208,12 @@ namespace Valkyrie.Simulation.AI
             }
 
             // 5. Pursue Airdrop if Warning or Available (reduced when under threat or low energy)
-            if (airdrop.IsWarningOrAvailable)
+            bool holdAmbushStealth = directive.HoldFireForAmbush && (closestEnemy == null || closestEnemyDist >= 11f);
+            if (airdrop.IsWarningOrAvailable && !holdAmbushStealth)
             {
                 float dropScore = 44f + stance.AirdropBias;
                 if (teamCmd.AirdropPriorityActive) dropScore += 44f;
+                if (directive.AssignedGroupRole == GroupRole.ObjectiveRoam) dropScore += 24f;
                 if (unit.Spec.CanCarryAirdrop) dropScore += 18f;
                 if (airdrop.Phase == AirdropPhase.Available) dropScore += 14f;
                 if (unit.IsBelowCaution || unit.EnergyPercent < 42f) dropScore -= 45f;
@@ -227,7 +229,7 @@ namespace Valkyrie.Simulation.AI
             }
 
             // 6. Close In For Melee Combat (D-004: Assault & Skirmisher dive into melee slash range!)
-            if (unit.Spec.HasMeleeAttack && !unit.IsSieged)
+            if (unit.Spec.HasMeleeAttack && !unit.IsSieged && !holdAmbushStealth)
             {
                 UnitState meleeTarget = SelectBestMeleeTarget(unit, directive, teamCmd, graph, allUnits, out float meleeScore);
                 if (meleeTarget != null)
@@ -246,9 +248,15 @@ namespace Valkyrie.Simulation.AI
                 }
             }
 
-            // 7. Ranged Engagement or Hold Objective / Position (D-005: prevent wandering off uncontested points)
-            UnitState bestTarget = SelectBestEnemyTarget(unit, directive, teamCmd, graph, allUnits, config, out float bestTargetScore, out bool triggeredAggressiveChase, rng);
-            if (bestTarget != null)
+            // 7. Ranged Engagement or Hold Objective / Position (D-005 & D-006 ambush stealth)
+            float bestTargetScore = -9999f;
+            bool triggeredAggressiveChase = false;
+            UnitState bestTarget = null;
+            if (!holdAmbushStealth)
+            {
+                bestTarget = SelectBestEnemyTarget(unit, directive, teamCmd, graph, allUnits, config, out bestTargetScore, out triggeredAggressiveChase, rng);
+            }
+            if (!holdAmbushStealth && bestTarget != null)
             {
                 Consider(new UtilityDecision
                 {
@@ -256,7 +264,7 @@ namespace Valkyrie.Simulation.AI
                     TargetNodeId = unit.CurrentNodeId,
                     TargetUnitId = bestTarget.UnitId,
                     Score = bestTargetScore,
-                    Label = $"交火:{bestTarget.Spec.DisplayName}",
+                    Label = unit.ActivePlaybookRole == PlaybookRole.Bait ? $"诱敌交火:{bestTarget.Spec.DisplayName}" : $"交火:{bestTarget.Spec.DisplayName}",
                     ReasonBubble = triggeredAggressiveChase ? "好战强追残能！" : null
                 });
             }
@@ -265,7 +273,16 @@ namespace Valkyrie.Simulation.AI
                 var curNode = graph.GetNode(unit.CurrentNodeId);
                 float holdScore = 24f;
                 string holdLabel = "原地警戒";
-                if (unit.CurrentNodeId == directive.PreferredObjectiveNodeId)
+                if (holdAmbushStealth)
+                {
+                    int stagingNode = SquadPlaybookDirector.PickFlankStagingNode(unit, teamCmd);
+                    if (unit.CurrentNodeId == stagingNode)
+                    {
+                        holdScore = 88f;
+                        holdLabel = "埋伏待命(停火)";
+                    }
+                }
+                else if (unit.CurrentNodeId == directive.PreferredObjectiveNodeId)
                 {
                     holdScore = (directive.ForceCrossChokePush ? 78f : 66f) + stance.CapturePointBias;
                     if (directive.HoldOutsideChoke) holdScore -= 36f;
@@ -311,8 +328,11 @@ namespace Valkyrie.Simulation.AI
                 }
             }
 
-            // 9. Autonomous Active Skills (GDD §6.1)
-            ConsiderSkillCandidates(unit, directive, teamCmd, graph, allUnits, config, now, Consider, retreatCoverBonus: 0f);
+            // 9. Autonomous Active Skills (GDD §6.1 & D-006 ambush stealth)
+            if (!holdAmbushStealth)
+            {
+                ConsiderSkillCandidates(unit, directive, teamCmd, graph, allUnits, config, now, Consider, retreatCoverBonus: 0f);
+            }
 
             // 10. Tactical Node Repositioning (danger-aware so units don't blindly walk into lethal outnumbered ambushes)
             ConsiderMovementCandidates(unit, directive, teamCmd, graph, allUnits, bestTarget, Consider);
@@ -391,7 +411,17 @@ namespace Valkyrie.Simulation.AI
                 {
                     score += 36f;
                 }
-                if (teamCmd.Tempo == TempoLevel.FullPush) score += 16f;
+                if (directive.PriorityFocusUnitId >= 0 && enemy.UnitId == directive.PriorityFocusUnitId)
+                {
+                    score += directive.IsPlaybookSpringActive ? 48f : 34f;
+                }
+                if (directive.MarkedEnemyUnitId >= 0 && enemy.UnitId == directive.MarkedEnemyUnitId)
+                {
+                    score += 34f;
+                }
+                if (enemy.AmbushExposedTimer > 0f) score += 24f;
+                if (teamCmd.Tempo == TempoLevel.FullPush || directive.IsPlaybookSpringActive) score += 16f;
+                if (unit.IsInspired) score += 18f;
                 if (unit.Personality == PersonalityTag.Aggressive) score += 10f;
                 if (unit.Personality == PersonalityTag.Cautious) score -= 12f;
 
@@ -461,6 +491,15 @@ namespace Valkyrie.Simulation.AI
                 {
                     score += 42f;
                 }
+                if (directive.PriorityFocusUnitId >= 0 && enemy.UnitId == directive.PriorityFocusUnitId)
+                {
+                    score += directive.IsPlaybookSpringActive ? 52f : 38f;
+                }
+                if (directive.MarkedEnemyUnitId >= 0 && enemy.UnitId == directive.MarkedEnemyUnitId)
+                {
+                    score += 34f;
+                }
+                if (enemy.AmbushExposedTimer > 0f) score += 26f;
 
                 bool chase = false;
                 if (unit.Personality == PersonalityTag.Aggressive && enemy.EnergyPercent < 30f && unit.EnergyPercent > 28f)
@@ -511,7 +550,7 @@ namespace Valkyrie.Simulation.AI
                 bool isLowCostCommanderSkill = skill.EnergyCost <= 7f;
 
                 if (!directive.AllowHighCostSkills && !isLowCostCommanderSkill) continue;
-                if (!unit.CanCastSkill(sIdx, skill.EnergyCost)) continue;
+                if (!unit.CanCastSkill(sIdx, skill.EnergyCost, directive.SkillEnergyCostMultiplier)) continue;
 
                 float syncAdjust = -directive.SynergyHoldBurstPenalty;
                 if (unit.Personality == PersonalityTag.Calm && teamCmd.Synergy == SynergyPolicy.SyncBurst)
@@ -519,14 +558,18 @@ namespace Valkyrie.Simulation.AI
                     syncAdjust += directive.IsInSynergyOverrideWindow ? 26f : -12f;
                 }
                 if (directive.IsInSynergyOverrideWindow) syncAdjust += 24f;
-                if (unit.OverdriveTimer > 0f) syncAdjust += 32f;
+                if (directive.IsPlaybookSpringActive) syncAdjust += 28f;
+                if (unit.OverdriveTimer > 0f || unit.IsInspired || teamCmd.HasTeamOverload) syncAdjust += 32f;
+
+            int preferredSkillTarget = directive.PriorityFocusUnitId >= 0 ? directive.PriorityFocusUnitId
+                : (directive.MarkedEnemyUnitId >= 0 ? directive.MarkedEnemyUnitId : -1);
 
                 switch (skill.Kind)
                 {
                     case SkillKind.AssaultBurstDash:
                     {
                         var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range,
-                            preferHighEvasion: true, excludeRepairStation: true, requireReachableElevation: true);
+                            preferHighEvasion: true, excludeRepairStation: true, requireReachableElevation: true, preferredUnitId: preferredSkillTarget);
                         if (target != null)
                         {
                             float score = 88f + stance.BurstAggressionBias + stance.MeleeBias * 0.4f + syncAdjust;
@@ -550,7 +593,7 @@ namespace Valkyrie.Simulation.AI
                     case SkillKind.SkirmisherDisruptLeap:
                     {
                         var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range,
-                            preferLowArmor: true, excludeRepairStation: true, requireReachableElevation: true);
+                            preferLowArmor: true, excludeRepairStation: true, requireReachableElevation: true, preferredUnitId: preferredSkillTarget);
                         if (target != null)
                         {
                             float score = 86f + stance.FlankBacklineBias * 0.5f + stance.MeleeBias * 0.4f + syncAdjust;
@@ -593,7 +636,7 @@ namespace Valkyrie.Simulation.AI
 
                     case SkillKind.SupportArmorPierceShot:
                     {
-                        var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range, preferHighArmor: true);
+                        var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range, preferHighArmor: true, preferredUnitId: preferredSkillTarget);
                         if (target != null)
                         {
                             float score = 76f + syncAdjust;
@@ -623,7 +666,11 @@ namespace Valkyrie.Simulation.AI
                         if (slot != null)
                         {
                             float score = 76f + stance.BarrierBias + retreatCoverBonus;
-                            if (teamCmd.Synergy == SynergyPolicy.AmbushPocket) score += 18f;
+                            if (teamCmd.MainTactic == MainTactic.LureAndAmbush && teamCmd.ActivePlaybookPhase == 3)
+                {
+                    score += 36f;
+                }
+                if (teamCmd.Synergy == SynergyPolicy.AmbushPocket) score += 18f;
                             if (teamCmd.Tempo == TempoLevel.EmergencyRetreat) score += 30f;
                             consider(new UtilityDecision
                             {
@@ -692,8 +739,30 @@ namespace Valkyrie.Simulation.AI
 
             bool shouldAvoidStaggerPush = teamCmd.Tempo == TempoLevel.NormalSkirmish
                 && !directive.IsOperatingIndependently
+                && !directive.IsPlaybookSpringActive
                 && aliveReadyAllies <= 2
                 && aliveEnemies >= 4;
+
+            UnitState markedEnemy = null;
+            if (directive.MarkedEnemyUnitId >= 0 && unit.EnergyPercent >= directive.EffectiveCautionThreshold + 10f)
+            {
+                var cand = FindUnitById(allUnits, directive.MarkedEnemyUnitId);
+                if (cand != null && cand.IsAlive && cand.Team != unit.Team)
+                {
+                    var mNode = graph.GetNode(cand.CurrentNodeId);
+                    if (mNode != null && mNode.Type != NodeType.RepairStation)
+                    {
+                        markedEnemy = cand;
+                    }
+                }
+            }
+
+            bool isAmbushStaging = teamCmd.MainTactic == MainTactic.LureAndAmbush
+                && (teamCmd.ActivePlaybookPhase == 1 || teamCmd.ActivePlaybookPhase == 2)
+                && !directive.IsOperatingIndependently;
+            int flankStagingNode = isAmbushStaging && unit.ActivePlaybookRole == PlaybookRole.Flanker
+                ? SquadPlaybookDirector.PickFlankStagingNode(unit, teamCmd)
+                : -1;
 
             for (int i = 0; i < graph.Nodes.Count; i++)
             {
@@ -722,6 +791,48 @@ namespace Valkyrie.Simulation.AI
                         score += stance.CapturePointBias;
                     }
                     if (directive.HoldOutsideChoke) score -= 36f;
+                }
+
+                // D-006: Lure & Ambush staging/pull positioning
+                if (isAmbushStaging)
+                {
+                    if (unit.ActivePlaybookRole == PlaybookRole.Flanker && node.NodeId == flankStagingNode)
+                    {
+                        score += 68f;
+                    }
+                    else if (unit.ActivePlaybookRole == PlaybookRole.Bait)
+                    {
+                        if (teamCmd.ActivePlaybookPhase == 1 && node.NodeId == teamCmd.PlaybookBaitNodeId) score += 62f;
+                        if (teamCmd.ActivePlaybookPhase == 2 && node.NodeId == teamCmd.PlaybookKillZoneNodeId) score += 74f;
+                    }
+                }
+
+                // D-006: Formation row depth preference
+                if (unit.FormationRow == FormationRow.Front && (node.Type == NodeType.CaptureA || node.Type == NodeType.CaptureB || node.Type == NodeType.Choke))
+                {
+                    score += 12f;
+                }
+                else if (unit.FormationRow == FormationRow.Back)
+                {
+                    if (node.Type == NodeType.HighGround) score += 14f;
+                    if ((node.Type == NodeType.CaptureA || node.Type == NodeType.CaptureB) && enemiesAtNode >= 2) score -= 12f;
+                }
+
+                // D-006: Man-marking pursuit (safely falls back when target is dead/in repair or self is low energy)
+                if (markedEnemy != null)
+                {
+                    if (node.NodeId == markedEnemy.CurrentNodeId) score += 36f;
+                    else if (graph.HasDirectUnblockedPath(node.NodeId, markedEnemy.CurrentNodeId, unit.Spec.CanLeapHighGround)) score += 18f;
+                }
+
+                // D-006: Group role GuardCore sticks close to core anchor / fragile allies
+                if (directive.AssignedGroupRole == GroupRole.GuardCore && teamCmd.CoreAnchorUnitId >= 0 && teamCmd.CoreAnchorUnitId != unit.UnitId)
+                {
+                    var coreUnit = FindUnitById(allUnits, teamCmd.CoreAnchorUnitId);
+                    if (coreUnit != null && coreUnit.IsAlive && node.NodeId == coreUnit.CurrentNodeId)
+                    {
+                        score += 24f;
+                    }
                 }
 
                 bool alignsWithFocusChoke = node.Type == NodeType.Choke && (
@@ -912,7 +1023,8 @@ namespace Valkyrie.Simulation.AI
             bool preferLowArmor = false,
             bool preferHighArmor = false,
             bool excludeRepairStation = false,
-            bool requireReachableElevation = false)
+            bool requireReachableElevation = false,
+            int preferredUnitId = -1)
         {
             UnitState best = null;
             float bestPriority = float.NegativeInfinity;
@@ -939,6 +1051,7 @@ namespace Valkyrie.Simulation.AI
                 if (preferHighEvasion) p += e.Spec.MobilityEvasion * 60f;
                 if (preferLowArmor) p += (1f - e.Spec.ArmorMitigation) * 35f;
                 if (preferHighArmor) p += (e.Spec.ArmorMitigation + (e.IsSieged ? 0.25f : 0f)) * 75f;
+                if (preferredUnitId >= 0 && e.UnitId == preferredUnitId) p += 65f;
                 if (p > bestPriority)
                 {
                     bestPriority = p;
@@ -1040,6 +1153,13 @@ namespace Valkyrie.Simulation.AI
                 {
                     s += 24f;
                     reason = "封锁侧翼绕后路线！";
+                }
+
+                if (teamCmd.MainTactic == MainTactic.LureAndAmbush && teamCmd.ActivePlaybookPhase == 3
+                    && (b.NodeA == teamCmd.PlaybookKillZoneNodeId || b.NodeB == teamCmd.PlaybookKillZoneNodeId))
+                {
+                    s += 44f;
+                    reason = "关门断退路！";
                 }
 
                 if (teamCmd.Tempo == TempoLevel.EmergencyRetreat || lowAlliesBehind > 0 || (anyLowAlly && enemiesAtOther > 0))

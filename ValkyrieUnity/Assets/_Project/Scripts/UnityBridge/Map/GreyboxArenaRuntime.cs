@@ -32,10 +32,12 @@ namespace Valkyrie.UnityBridge.Map
             public int BarrierId;
             public GameObject Root;
             public Renderer WallRenderer;
+            public Renderer EmitterRenderer;
             public NavMeshObstacle Obstacle;
         }
 
         private readonly Dictionary<int, BarrierVisual> _barriers = new Dictionary<int, BarrierVisual>();
+        private readonly Dictionary<int, GameObject> _smokeClouds = new Dictionary<int, GameObject>();
         private readonly List<GameObject> _tacticalOverlayObjects = new List<GameObject>();
         private readonly List<Renderer> _semiTransparentRoofs = new List<Renderer>();
 
@@ -129,6 +131,17 @@ namespace Valkyrie.UnityBridge.Map
             var nodeGo = new GameObject($"Node_{node.NodeId}_{node.Type}");
             nodeGo.transform.SetParent(parent, false);
             nodeGo.transform.position = pos;
+
+            // Translucent Smoke Screen sphere (hidden unless Smoke Screen card is active on this node)
+            var smoke = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+            smoke.name = $"SmokeCloud_{node.NodeId}";
+            smoke.transform.SetParent(nodeGo.transform, false);
+            smoke.transform.localPosition = new Vector3(0f, 1.8f, 0f);
+            smoke.transform.localScale = new Vector3(node.Radius * 1.9f, 5.2f, node.Radius * 1.9f);
+            Destroy(smoke.GetComponent<Collider>());
+            smoke.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateTransparentUnlit(new Color(0.76f, 0.82f, 0.86f, 0.56f));
+            smoke.SetActive(false);
+            _smokeClouds[node.NodeId] = smoke;
 
             // Low cover blocks at each CoverSlot facing direction
             for (int s = 0; s < node.Slots.Count; s++)
@@ -226,7 +239,8 @@ namespace Valkyrie.UnityBridge.Map
             emitter.transform.localPosition = new Vector3(0f, 0.08f, 0f);
             emitter.transform.localScale = new Vector3(slot.Width, 0.16f, 0.6f);
             Destroy(emitter.GetComponent<Collider>());
-            emitter.GetComponent<Renderer>().sharedMaterial = GreyboxMaterialUtil.CreateLit(new Color(0.42f, 0.48f, 0.55f));
+            var emitterRenderer = emitter.GetComponent<Renderer>();
+            emitterRenderer.sharedMaterial = GreyboxMaterialUtil.CreateLit(new Color(0.42f, 0.48f, 0.55f));
 
             // Semi-transparent energy barrier wall + NavMeshObstacle carving (GDD §6.3)
             var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
@@ -249,6 +263,7 @@ namespace Valkyrie.UnityBridge.Map
                 BarrierId = slot.BarrierId,
                 Root = wall,
                 WallRenderer = wallRenderer,
+                EmitterRenderer = emitterRenderer,
                 Obstacle = obstacle
             };
         }
@@ -309,13 +324,23 @@ namespace Valkyrie.UnityBridge.Map
 
         public bool IsTacticalLayerVisible => _tacticalLayerVisible;
 
-        public void SyncVisuals(SimWorld world)
+        public void SyncVisuals(SimWorld world, bool highlightOpenBarriers = false, int hoveredBarrierId = -1)
         {
             // Sync Capture Point A/B ring colors based on attacker capture progress
             UpdateCaptureRing(_pointARingRenderer, world.PointA);
             UpdateCaptureRing(_pointBRingRenderer, world.PointB);
 
-            // Sync Commander Barriers
+            // Sync Smoke Screen node clouds (D-006)
+            for (int i = 0; i < world.Graph.Nodes.Count; i++)
+            {
+                var n = world.Graph.Nodes[i];
+                if (_smokeClouds.TryGetValue(n.NodeId, out var cloud))
+                {
+                    if (cloud.activeSelf != n.IsSmoked) cloud.SetActive(n.IsSmoked);
+                }
+            }
+
+            // Sync Commander / Card Barriers & open slot highlights while aiming barrier card
             for (int i = 0; i < world.Graph.Barriers.Count; i++)
             {
                 var b = world.Graph.Barriers[i];
@@ -334,9 +359,24 @@ namespace Valkyrie.UnityBridge.Map
                     if (vis.WallRenderer.material.HasProperty("_Color"))
                         vis.WallRenderer.material.SetColor("_Color", col);
                 }
+                if (vis.EmitterRenderer != null)
+                {
+                    Color emitCol = new Color(0.42f, 0.48f, 0.55f);
+                    if (highlightOpenBarriers && !b.IsActive)
+                    {
+                        float pulse = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 8f);
+                        emitCol = b.BarrierId == hoveredBarrierId
+                            ? new Color(1.0f, 0.92f, 0.22f)
+                            : Color.Lerp(new Color(0.18f, 0.72f, 1.0f), new Color(0.65f, 0.96f, 1.0f), pulse);
+                    }
+                    if (vis.EmitterRenderer.material.HasProperty("_BaseColor"))
+                        vis.EmitterRenderer.material.SetColor("_BaseColor", emitCol);
+                    if (vis.EmitterRenderer.material.HasProperty("_Color"))
+                        vis.EmitterRenderer.material.SetColor("_Color", emitCol);
+                }
             }
 
-            // Sync Airdrop sky pillar & crate
+            // Sync Airdrop sky pillar & crate (follows randomized drop node per D-006!)
             if (_airdropBeaconRoot != null)
             {
                 var phase = world.Airdrop.State.Phase;
@@ -344,11 +384,17 @@ namespace Valkyrie.UnityBridge.Map
                 _airdropBeaconRoot.SetActive(showBeacon);
                 if (showBeacon)
                 {
+                    var dropNode = world.Graph.GetNode(world.Airdrop.State.NodeId);
+                    if (dropNode != null)
+                    {
+                        _airdropBeaconRoot.transform.position = dropNode.Position.ToUnity();
+                    }
                     _airdropCrate.SetActive(phase == AirdropPhase.Available);
-                    float pulse = 0.25f + 0.15f * Mathf.Sin(Time.unscaledTime * 5f);
+                    float pulse = 0.28f + 0.16f * Mathf.Sin(Time.unscaledTime * 5f);
+                    bool isBuff = world.Airdrop.State.IsBuffDrop;
                     Color pillarCol = phase == AirdropPhase.Warning
-                        ? new Color(1.0f, 0.84f, 0.12f, pulse)
-                        : new Color(0.25f, 1.0f, 0.45f, 0.38f);
+                        ? (isBuff ? new Color(0.32f, 0.96f, 0.62f, pulse) : new Color(1.0f, 0.84f, 0.12f, pulse))
+                        : (isBuff ? new Color(0.20f, 1.0f, 0.55f, 0.44f) : new Color(1.0f, 0.72f, 0.18f, 0.44f));
                     if (_airdropBeaconRenderer.material.HasProperty("_BaseColor"))
                         _airdropBeaconRenderer.material.SetColor("_BaseColor", pillarCol);
                     if (_airdropBeaconRenderer.material.HasProperty("_Color"))
@@ -410,6 +456,7 @@ namespace Valkyrie.UnityBridge.Map
         private void ClearExisting()
         {
             _barriers.Clear();
+            _smokeClouds.Clear();
             _tacticalOverlayObjects.Clear();
             _semiTransparentRoofs.Clear();
             for (int i = transform.childCount - 1; i >= 0; i--)

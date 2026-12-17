@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using NUnit.Framework;
+using Valkyrie.Simulation.AI;
 using Valkyrie.Simulation.Combat;
 using Valkyrie.Simulation.Commands;
 using Valkyrie.Simulation.Core;
@@ -586,6 +587,209 @@ namespace Valkyrie.Tests.EditMode
                 Assert.IsFalse(float.IsNaN(world.Units[i].Energy), "Unit energy must never become NaN.");
                 Assert.IsFalse(float.IsNaN(world.Units[i].Position.X), "Unit position must never become NaN.");
             }
+        }
+
+        [Test]
+        public void EmotionAndInspire_RisesInCombatDecaysWhenStagnantAndInspiresAtFull()
+        {
+            var world = new SimWorld(seed: 2001);
+            world.EnableDefenderCoachAI = false;
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var bastion = FindUnit(world, TeamSide.Attacker, DesignDirection.Bastion);
+
+            // Isolate units so no stray combat alters timers
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                if (world.Units[i].Team == TeamSide.Defender)
+                {
+                    world.Units[i].IsAlive = false;
+                    world.Units[i].RespawnTimer = 999f;
+                }
+            }
+
+            Assert.AreEqual(0f, assault.Emotion, 0.01f);
+            Assert.IsFalse(world.TryInspireUnit(TeamSide.Attacker, assault.UnitId), "Cannot inspire before emotion reaches 100.");
+
+            // Simulate active combat activity -> emotion rises
+            assault.LastCombatActivityTime = world.MatchTime;
+            for (int i = 0; i < 40; i++)
+            {
+                assault.LastCombatActivityTime = world.MatchTime;
+                world.Tick(0.05f);
+            }
+            float afterCombat = assault.Emotion;
+            Assert.Greater(afterCombat, 6f, "Emotion should rise continuously during active combat.");
+
+            // Wait past active tail (1.35s) + grace period (3.5s) and verify stagnant decay
+            for (int i = 0; i < 40; i++) world.Tick(0.05f); // 2.0s lull
+            float peakAtLull = assault.Emotion;
+            for (int i = 0; i < 120; i++) world.Tick(0.05f); // 6.0s more idle
+            Assert.Less(assault.Emotion, peakAtLull, "Emotion should decay slowly when stagnant past grace period.");
+
+            // Fill Bastion emotion to 100 -> single-button Inspire grants inspired state + tank shield
+            world.AddEmotion(bastion, 120f);
+            Assert.IsTrue(bastion.IsEmotionFull);
+            Assert.IsTrue(world.TryInspireUnit(TeamSide.Attacker, bastion.UnitId));
+            Assert.AreEqual(0f, bastion.Emotion, 0.01f);
+            Assert.IsTrue(bastion.IsInspired);
+            Assert.Greater(bastion.Shield, 15f, "Inspired Bastion should automatically receive temporary shield.");
+            Assert.AreEqual(1, bastion.Stats.TimesInspired);
+            Assert.IsFalse(world.TryInspireUnit(TeamSide.Attacker, bastion.UnitId), "Cannot double-inspire while already inspired.");
+        }
+
+        [Test]
+        public void TacticalCards_DealPlayAndAirdropOverflowWork()
+        {
+            var world = new SimWorld(seed: 2002);
+            world.EnableDefenderCoachAI = false;
+
+            // Starter cards capped at MaxStarterCards (2)
+            world.DealStarterCards(TeamSide.Attacker, new[]
+            {
+                TacticalCardType.EmergencyBarrier,
+                TacticalCardType.EmpGrenade,
+                TacticalCardType.SmokeScreen
+            });
+            Assert.AreEqual(2, world.AttackerCommands.CardHand.Count, "Starter cards must be capped at MaxStarterCards (2).");
+
+            // 1. EmergencyBarrier card activates barrier slot
+            int barrierCardId = world.AttackerCommands.CardHand[0].InstanceId;
+            var chokePos = world.Graph.GetBarrier(GreyboxSector01MapFactory.BarrierChokeA).Center;
+            Assert.IsTrue(world.TryPlayCard(TeamSide.Attacker, barrierCardId, chokePos));
+            Assert.IsTrue(world.Graph.GetBarrier(GreyboxSector01MapFactory.BarrierChokeA).IsActive);
+
+            // 2. EmpGrenade drains energy, silences, breaks siege & applies armor break
+            var defBastion = FindUnit(world, TeamSide.Defender, DesignDirection.Bastion);
+            defBastion.IsSieged = true;
+            defBastion.SiegeTimer = 5f;
+            defBastion.Energy = 90f;
+            int empCardId = world.AttackerCommands.CardHand[0].InstanceId;
+            Assert.IsTrue(world.TryPlayCard(TeamSide.Attacker, empCardId, defBastion.Position));
+            Assert.Less(defBastion.Energy, 80f);
+            Assert.IsFalse(defBastion.IsSieged, "EMP card must interrupt Bastion siege.");
+            Assert.Greater(defBastion.EmpSilencedTimer, 1f);
+            Assert.Greater(defBastion.ArmorBreakMarkTimer, 1f);
+
+            // 3. SmokeScreen blocks LOS across node
+            world.Graph.GetBarrier(GreyboxSector01MapFactory.BarrierChokeA).Deactivate();
+            Assert.IsTrue(world.Graph.HasLineOfSight(GreyboxSector01MapFactory.NodeChokeA, GreyboxSector01MapFactory.NodeCaptureA));
+            Assert.IsTrue(world.AttackerCommands.TryAddCard(TacticalCardType.SmokeScreen, 4, out var smokeCard));
+            Assert.IsTrue(world.TryPlayCard(TeamSide.Attacker, smokeCard.InstanceId, SimVec3.Zero, targetNodeId: GreyboxSector01MapFactory.NodeChokeA));
+            Assert.IsFalse(world.Graph.HasLineOfSight(GreyboxSector01MapFactory.NodeChokeA, GreyboxSector01MapFactory.NodeCaptureA),
+                "Active smoke screen must sever ranged LOS through the smoked node.");
+
+            // 4. EnergyBattery restores energy, grants shield (absorbs damage first) & adds emotion
+            var atkAssault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            atkAssault.Energy = 35f;
+            atkAssault.Emotion = 10f;
+            Assert.IsTrue(world.AttackerCommands.TryAddCard(TacticalCardType.EnergyBattery, 4, out var batCard));
+            Assert.IsTrue(world.TryPlayCard(TeamSide.Attacker, batCard.InstanceId, atkAssault.Position, targetUnitId: atkAssault.UnitId));
+            Assert.GreaterOrEqual(atkAssault.Energy, 74f);
+            Assert.Greater(atkAssault.Shield, 10f);
+            Assert.Greater(atkAssault.Emotion, 25f);
+
+            float energyBeforeHit = atkAssault.Energy;
+            CombatResolver.ApplyEnergyDamage(defBastion, atkAssault, 10f, world.MatchTime, world.Events, out _);
+            Assert.AreEqual(energyBeforeHit, atkAssault.Energy, 0.01f, "Shield should absorb incoming damage before deducting energy.");
+
+            // 5. Hand full (4) overflow on airdrop pickup grants team energy & emotion instead of losing reward
+            world.AttackerCommands.CardHand.Clear();
+            for (int i = 0; i < 4; i++)
+            {
+                Assert.IsTrue(world.AttackerCommands.TryAddCard(TacticalCardType.SmokeScreen, 4, out _));
+            }
+            Assert.IsFalse(world.AttackerCommands.TryAddCard(TacticalCardType.EmpGrenade, 4, out _), "Hand must reject 5th card.");
+
+            atkAssault.Energy = 50f;
+            atkAssault.Emotion = 0f;
+            atkAssault.IsMoving = false;
+            atkAssault.CurrentNodeId = GreyboxSector01MapFactory.NodeAirdropCenter;
+            atkAssault.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeAirdropCenter).Position;
+            world.Airdrop.State.Phase = AirdropPhase.Available;
+            world.Airdrop.State.NodeId = GreyboxSector01MapFactory.NodeAirdropCenter;
+            world.Airdrop.State.IsBuffDrop = false;
+            world.Airdrop.State.PendingCardType = TacticalCardType.EmpGrenade;
+            world.Airdrop.State.CountdownTimer = 20f;
+            world.Tick(0.05f);
+            Assert.AreEqual(4, world.AttackerCommands.CardHand.Count);
+            Assert.Greater(atkAssault.Energy, 58f, "Overflow card drop must convert to team energy bonus.");
+            Assert.Greater(atkAssault.Emotion, 12f, "Overflow card drop must convert to team emotion bonus.");
+        }
+
+        [Test]
+        public void Crossfire_OutnumberingAmplifiesDamageAndBreaksCover()
+        {
+            var graph = GreyboxSector01MapFactory.Create();
+            var cfg = new SimBalanceConfig();
+
+            var shooter = MakeUnit(1, TeamSide.Attacker, PrototypeRosterFactory.CreateBastion(), new SimVec3(-16f, 0f, -11f));
+            var target = MakeUnit(6, TeamSide.Defender, PrototypeRosterFactory.CreateAssault(), new SimVec3(-18f, 0f, 9f));
+            target.Forward = new SimVec3(0f, 0f, -1f);
+            var slot = graph.ReserveSlot(GreyboxSector01MapFactory.NodeCaptureA, target.UnitId, new SimVec3(0f, 0f, -1f));
+            target.AssignedSlotId = slot.SlotId;
+            target.Position = slot.Position;
+
+            target.IncomingAttackersCount = 1;
+            float dmg1 = CombatResolver.ComputeDamage(shooter, target, 20f, graph, cfg).FinalDamage;
+
+            target.IncomingAttackersCount = 2;
+            float dmg2 = CombatResolver.ComputeDamage(shooter, target, 20f, graph, cfg).FinalDamage;
+
+            target.IncomingAttackersCount = 3;
+            float dmg3 = CombatResolver.ComputeDamage(shooter, target, 20f, graph, cfg).FinalDamage;
+
+            Assert.Greater(dmg2, dmg1 * 1.12f, "2 distinct attackers should trigger crossfire damage & evasion penalty.");
+            Assert.Greater(dmg3, dmg2 * 1.10f, "3+ distinct attackers should further amplify damage and break cover.");
+        }
+
+        [Test]
+        public void PlaybookAndMarking_LureAmbushSpringsAndMarkingResolvesCleanly()
+        {
+            var world = new SimWorld(seed: 2003);
+            world.EnableDefenderCoachAI = false;
+
+            // Configure Defender for LureAndAmbush at A (Bait pokes Choke A, kills inside Capture A)
+            world.DefenderCommands.TrySetFocus(StrategicFocus.FocusA);
+            var defSkirm = FindUnit(world, TeamSide.Defender, DesignDirection.Skirmisher);
+            var defAssault = FindUnit(world, TeamSide.Defender, DesignDirection.Assault);
+            var defBastion = FindUnit(world, TeamSide.Defender, DesignDirection.Bastion);
+            defSkirm.TacticalGroupId = 1;
+            defAssault.TacticalGroupId = 0;
+            defBastion.TacticalGroupId = 0;
+            world.DefenderCommands.GroupARole = GroupRole.FlankAmbush;
+            world.DefenderCommands.GroupBRole = GroupRole.LureBait;
+            world.DefenderCommands.SetMainTactic(MainTactic.LureAndAmbush);
+
+            // Place bait at Choke A so Setup transitions straight into Pull, and put 2 attackers inside Capture A trap zone
+            defSkirm.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
+            defSkirm.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeChokeA).Position;
+
+            var atk1 = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var atk2 = FindUnit(world, TeamSide.Attacker, DesignDirection.Skirmisher);
+            var capAPos = world.Graph.GetNode(GreyboxSector01MapFactory.NodeCaptureA).Position;
+            atk1.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            atk1.Position = capAPos;
+            atk2.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            atk2.Position = capAPos + new SimVec3(2f, 0f, 0f);
+
+            bool sawSpring = false;
+            for (int i = 0; i < 20; i++)
+            {
+                world.Tick(0.05f);
+                if (world.DefenderCommands.ActivePlaybookPhase == (int)PlaybookPhase.Spring)
+                {
+                    sawSpring = true;
+                    break;
+                }
+            }
+
+            Assert.IsTrue(sawSpring, "LureAndAmbush director must spring when 2+ enemies enter the kill zone.");
+            Assert.Greater(atk1.AmbushExposedTimer, 0f, "Enemies caught in ambush spring should receive AmbushExposed debuff.");
+
+            // Test man-marking directive propagation & safe resolution
+            world.DefenderCommands.SetMarkingTarget(defAssault.SquadIndex, atk2.UnitId);
+            var dir = CommandPriorityResolver.Resolve(defAssault, world.DefenderCommands, world.Graph, world.Config, false);
+            Assert.AreEqual(atk2.UnitId, dir.MarkedEnemyUnitId, "Man-marking target must propagate into EffectiveDirective.");
         }
 
         private static UnitState FindUnit(SimWorld world, TeamSide team, DesignDirection direction)
