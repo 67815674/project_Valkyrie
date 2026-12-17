@@ -30,7 +30,9 @@ namespace Valkyrie.Simulation.Combat
             SimBalanceConfig config,
             float extraArmorPen = 0f,
             float extraTracking = 0f,
-            bool isMelee = false)
+            bool isMelee = false,
+            bool isMovingFirePenalty = false,
+            bool hasProtectCoreAura = false)
         {
             float dist = SimVec3.Distance(attacker.Position, target.Position);
 
@@ -68,6 +70,11 @@ namespace Valkyrie.Simulation.Combat
             if (target.DroneBuffTimer > 0f)
             {
                 terrainMod *= 0.85f;
+            }
+
+            if (hasProtectCoreAura)
+            {
+                terrainMod *= config.ProtectCoreMitigationScale;
             }
 
             if (isRearFlank)
@@ -115,6 +122,7 @@ namespace Valkyrie.Simulation.Combat
             float channelScale = isMelee ? config.MeleeDamageScale : config.RangedDamageScale;
             float buffMult = config.GlobalDamageScale * channelScale;
             if (!isMelee && attacker.IsSieged) buffMult *= 1.28f;
+            if (isMovingFirePenalty) buffMult *= config.MovingFirePenaltyForHeavy;
             if (attacker.TacticalPulseBuffTimer > 0f) buffMult *= 1.16f;
             if (!isMelee && attacker.DisruptedAimTimer > 0f) buffMult *= 0.72f;
             if (target.ArmorBreakMarkTimer > 0f) buffMult *= 1.12f;
@@ -147,7 +155,15 @@ namespace Valkyrie.Simulation.Combat
             target.Energy -= applied;
             target.LastDamagedTime = now;
             target.RecentDamageTaken += applied;
-            target.IncomingAttackersCount++;
+            if (attacker != null && attacker.UnitId >= 1 && attacker.UnitId <= 64)
+            {
+                target.RecentAttackerMask |= 1UL << (attacker.UnitId - 1);
+                target.IncomingAttackersCount = SimMath.PopCount(target.RecentAttackerMask);
+            }
+            else if (attacker != null)
+            {
+                target.IncomingAttackersCount++;
+            }
 
             // Immediate reactive AI interrupt if dropping below caution or taking sudden burst (D-004)
             if ((prevEnergyPct >= target.EffectiveCautionThreshold && target.EnergyPercent < target.EffectiveCautionThreshold)

@@ -66,6 +66,7 @@ namespace Valkyrie.Simulation.Units
         public float BarrierBias;
         public float BurstAggressionBias;
         public float MeleeBias;
+        public float CapturePointBias;
     }
 
     public sealed class SkillSpec
@@ -155,6 +156,7 @@ namespace Valkyrie.Simulation.Units
         public float RespawnTimer;
         public float LastDamagedTime = -99f;
         public float RecentDamageTaken;      // Decaying 2.5s incoming burst tracker (D-004)
+        public ulong RecentAttackerMask;     // Distinct attacker unit bitmask (D-005)
         public int IncomingAttackersCount;
         public bool NeedImmediateRethink;
 
@@ -192,6 +194,7 @@ namespace Valkyrie.Simulation.Units
         public float[] SkillCooldowns;
         public bool IsSieged;
         public float SiegeTimer;
+        public float SiegeNoTargetTimer;
         public float OverdriveTimer;
         public float EmpSilencedTimer;
         public float DisruptedAimTimer;
@@ -268,13 +271,13 @@ namespace Valkyrie.Simulation.Units
             HasMeleeAttack = true,
             PrefersMeleeEngagement = true,
             MeleeRange = 4.6f,
-            MeleePower = 8.2f,
+            MeleePower = 7.8f,
             MeleeInterval = 0.95f,
             MeleeTracking = 0.96f,  // Sweeping slashes shred evasive Skirmishers
             MeleeArmorPen = 0.20f,  // Still countered head-on by heavy Bastion armor
             MobilityEvasion = 0.18f,
             TrackingAccuracy = 0.88f,
-            ArmorMitigation = 0.18f,
+            ArmorMitigation = 0.25f,
             ArmorPenetration = 0.15f,
             PrimaryAttackEnergyCost = 0f,
             CanLeapHighGround = false,
@@ -314,7 +317,7 @@ namespace Valkyrie.Simulation.Units
                     EnergyCost = 14f,
                     Cooldown = 8.0f,
                     Range = 19f,
-                    Power = 15.5f,
+                    Power = 14.5f,
                     Radius = 5.5f
                 }
             }
@@ -336,8 +339,8 @@ namespace Valkyrie.Simulation.Units
             HasMeleeAttack = true,
             PrefersMeleeEngagement = true,
             MeleeRange = 4.2f,
-            MeleePower = 6.8f,
-            MeleeInterval = 0.82f,
+            MeleePower = 5.6f,
+            MeleeInterval = 0.90f,
             MeleeTracking = 0.84f,
             MeleeArmorPen = 0.14f,
             MeleeDisruptDuration = 2.4f, // Melee strikes disrupt ranged Support/Commander aiming
@@ -382,9 +385,9 @@ namespace Valkyrie.Simulation.Units
                     Kind = SkillKind.SkirmisherDisruptLeap,
                     Name = "贴脸干扰斩",
                     EnergyCost = 12f,
-                    Cooldown = 7.5f,
+                    Cooldown = 8.5f,
                     Range = 22f,
-                    Power = 12.5f,
+                    Power = 10.5f,
                     Duration = 3.5f
                 }
             }
@@ -397,8 +400,8 @@ namespace Valkyrie.Simulation.Units
             DisplayName = "铁壁",
             Direction = DesignDirection.Bastion,
             DefaultPersonality = PersonalityTag.Steady,
-            BaseFirepower = 7.6f,
-            FireInterval = 1.30f,
+            BaseFirepower = 8.6f,
+            FireInterval = 1.22f,
             OptimalRange = 24f,
             MaxRange = 33f,
             MoveSpeed = 5.4f,
@@ -411,7 +414,7 @@ namespace Valkyrie.Simulation.Units
             MeleeTracking = 0.78f,
             MeleeArmorPen = 0.25f,
             MobilityEvasion = 0.04f,
-            TrackingAccuracy = 0.48f,
+            TrackingAccuracy = 0.52f,
             ArmorMitigation = 0.42f,
             ArmorPenetration = 0.25f,
             PrimaryAttackEnergyCost = 0f,
@@ -438,7 +441,8 @@ namespace Valkyrie.Simulation.Units
                     ShortCode = "固守",
                     Description = "深入目标据点依托掩体稳守进度，承担正面火力",
                     CautionOffset = -8f,
-                    BurstAggressionBias = 10f
+                    BurstAggressionBias = 10f,
+                    CapturePointBias = 36f
                 }
             },
             Skills = new[]
@@ -463,8 +467,8 @@ namespace Valkyrie.Simulation.Units
             DisplayName = "长弓",
             Direction = DesignDirection.Support,
             DefaultPersonality = PersonalityTag.Cautious,
-            BaseFirepower = 6.8f,
-            FireInterval = 1.45f,
+            BaseFirepower = 8.2f,
+            FireInterval = 1.35f,
             OptimalRange = 38f,
             MaxRange = 48f,
             MoveSpeed = 6.6f,
@@ -510,7 +514,7 @@ namespace Valkyrie.Simulation.Units
                     EnergyCost = 13f,
                     Cooldown = 8.5f,
                     Range = 48f,
-                    Power = 14.5f,
+                    Power = 16.0f,
                     Duration = 5.5f
                 }
             }
@@ -530,9 +534,9 @@ namespace Valkyrie.Simulation.Units
             MoveSpeed = 7.2f,
             HasMeleeAttack = false,
             PrefersMeleeEngagement = false,
-            MobilityEvasion = 0.14f,
+            MobilityEvasion = 0.18f,
             TrackingAccuracy = 0.50f,
-            ArmorMitigation = 0.06f,
+            ArmorMitigation = 0.10f,
             ArmorPenetration = 0.15f,
             PrimaryAttackEnergyCost = 0f,
             CanLeapHighGround = false,
@@ -600,6 +604,7 @@ namespace Valkyrie.Simulation.Units
         {
             CreateAssault(),
             CreateSkirmisher(),
+            CreateBastion(),
             CreateSupport(),
             CreateCommander()
         };
@@ -608,6 +613,7 @@ namespace Valkyrie.Simulation.Units
         {
             CreateBastion(),
             CreateAssault(),
+            CreateSkirmisher(),
             CreateSupport(),
             CreateCommander()
         };

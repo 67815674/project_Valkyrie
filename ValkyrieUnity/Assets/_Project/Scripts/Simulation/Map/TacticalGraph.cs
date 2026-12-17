@@ -232,9 +232,9 @@ namespace Valkyrie.Simulation.Map
                 if (!bar.IsActive) continue;
                 if (SegmentPassesNearPointXZ(a.Position, b.Position, bar.Center, bar.Width * 0.55f))
                 {
-                    // High ground can shoot over barriers only if both elevated; otherwise barrier blocks straight fire
+                    // High ground (e.g. 4.0m) can shoot over ground-level barriers (3.6m)
                     float maxElev = Math.Max(a.Elevation, b.Elevation);
-                    if (maxElev < bar.Center.Y + bar.Height + 1.5f)
+                    if (maxElev < bar.Center.Y + bar.Height)
                     {
                         return false;
                     }
@@ -274,6 +274,20 @@ namespace Valkyrie.Simulation.Map
                 }
             }
             return null;
+        }
+
+        public bool HasDirectUnblockedPath(int fromNodeId, int toNodeId, bool canLeapHighGround)
+        {
+            if (fromNodeId == toNodeId) return true;
+            for (int i = 0; i < Edges.Count; i++)
+            {
+                var e = Edges[i];
+                if (!e.Connects(fromNodeId, toNodeId)) continue;
+                if (e.RequiresHighMobility && !canLeapHighGround) continue;
+                if (IsEdgeBlockedByBarrier(e)) continue;
+                return true;
+            }
+            return false;
         }
 
         /// <summary>

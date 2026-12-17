@@ -29,7 +29,7 @@ namespace Valkyrie.Simulation.Match
         public readonly SimEventBus Events = new SimEventBus();
         public readonly AirdropSystem Airdrop;
 
-        public readonly List<UnitState> Units = new List<UnitState>(8);
+        public readonly List<UnitState> Units = new List<UnitState>(10);
         public readonly TeamCommandState AttackerCommands;
         public readonly TeamCommandState DefenderCommands;
         public readonly CapturePointState PointA;
@@ -154,9 +154,9 @@ namespace Valkyrie.Simulation.Match
             DefenderCommands.Tick(dt, Config);
 
             if (EnableDefenderCoachAI)
-                _defenderCoach.Tick(dt, DefenderCommands, Units, Airdrop.State, PointA.AttackerProgress, PointB.AttackerProgress, Config);
+                _defenderCoach.Tick(dt, DefenderCommands, Units, Airdrop.State, PointA.Owner, PointA.AttackerProgress, PointB.Owner, PointB.AttackerProgress, Config);
             if (EnableAttackerCoachAI)
-                _attackerCoach.Tick(dt, AttackerCommands, Units, Airdrop.State, PointA.AttackerProgress, PointB.AttackerProgress, Config);
+                _attackerCoach.Tick(dt, AttackerCommands, Units, Airdrop.State, PointA.Owner, PointA.AttackerProgress, PointB.Owner, PointB.AttackerProgress, Config);
 
             // 2. Update Core Anchor & Synergy Windows
             UpdateSynergyAnchorsAndWindows(AttackerCommands);
@@ -172,14 +172,14 @@ namespace Valkyrie.Simulation.Match
                 DefenderCommands.AirdropPriorityActive = false;
             });
 
-            // 5. Update Units (respawn, timers, movement, melee, dodge, repair, attacks)
+            // 5. Update Units (respawn, timers, movement, melee, dodge, repair, attacks, separation)
             UpdateUnits(dt);
 
-            // 6. Reactive threat interrupts (D-004: immediate rethink on sudden burst / caution cross)
+            // 6. Reactive threat interrupts (D-004: immediate rethink on sudden burst / caution cross; never interrupt mid-leap)
             for (int i = 0; i < Units.Count; i++)
             {
                 var u = Units[i];
-                if (u.IsAlive && u.NeedImmediateRethink)
+                if (u.IsAlive && u.NeedImmediateRethink && !u.IsLeaping)
                 {
                     u.NeedImmediateRethink = false;
                     RunAiDecisionForUnit(u);
@@ -194,13 +194,14 @@ namespace Valkyrie.Simulation.Match
                 RunAiDecisionPass();
             }
 
-            // Reset per-window attacker count cleanly every 1.2s
+            // Reset per-window distinct attacker mask cleanly every 1.5s
             _threatDecayWindowTimer += dt;
-            if (_threatDecayWindowTimer >= 1.2f)
+            if (_threatDecayWindowTimer >= 1.5f)
             {
                 _threatDecayWindowTimer = 0f;
                 for (int i = 0; i < Units.Count; i++)
                 {
+                    Units[i].RecentAttackerMask = 0UL;
                     Units[i].IncomingAttackersCount = 0;
                 }
             }
@@ -229,7 +230,10 @@ namespace Valkyrie.Simulation.Match
             {
                 var u = Units[i];
                 if (!u.IsAlive || u.Team != cmd.Team) continue;
-                float s = u.EnergyPercent + (u.CarriedAirdrop != AirdropItemType.None ? 80f : 0f) + u.Spec.ArmorMitigation * 40f;
+                float s = u.EnergyPercent
+                    + (u.CarriedAirdrop != AirdropItemType.None ? 80f : 0f)
+                    + u.Spec.ArmorMitigation * 55f
+                    + (u.Spec.OptimalRange < 28f ? 18f : -14f);
                 if (s > bestCoreScore)
                 {
                     bestCoreScore = s;
@@ -246,6 +250,7 @@ namespace Valkyrie.Simulation.Match
                 if (focusTarget >= 0)
                 {
                     cmd.TriggerSynergyWindow(focusTarget, Config);
+                    FlagTeamSynergyRethink(cmd.Team);
                     var target = GetUnit(focusTarget);
                     Events.Emit(new SimEvent
                     {
@@ -264,6 +269,7 @@ namespace Valkyrie.Simulation.Match
                 if (trapTarget >= 0)
                 {
                     cmd.TriggerSynergyWindow(trapTarget, Config);
+                    FlagTeamSynergyRethink(cmd.Team);
                     var target = GetUnit(trapTarget);
                     Events.Emit(new SimEvent
                     {
@@ -274,6 +280,18 @@ namespace Valkyrie.Simulation.Match
                         ToPos = target != null ? target.Position : SimVec3.Zero,
                         Message = $"【诱敌口袋】收口包夹 → {target?.Spec.DisplayName}!"
                     });
+                }
+            }
+        }
+
+        private void FlagTeamSynergyRethink(TeamSide team)
+        {
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var u = Units[i];
+                if (u.IsAlive && u.Team == team && !u.IsOperatingIndependently)
+                {
+                    u.NeedImmediateRethink = true;
                 }
             }
         }
@@ -316,7 +334,23 @@ namespace Valkyrie.Simulation.Match
                 var e = Units[i];
                 if (!e.IsAlive || e.Team == team) continue;
                 var node = Graph.GetNode(e.CurrentNodeId);
-                if (node != null && (node.Type == NodeType.CaptureA || node.Type == NodeType.CaptureB || node.Type == NodeType.AirdropZone))
+                if (node == null || (node.Type != NodeType.CaptureA && node.Type != NodeType.CaptureB && node.Type != NodeType.AirdropZone))
+                {
+                    continue;
+                }
+
+                int alliesReady = 0;
+                for (int j = 0; j < Units.Count; j++)
+                {
+                    var a = Units[j];
+                    if (!a.IsAlive || a.Team != team || a.IsOperatingIndependently) continue;
+                    if (SimVec3.Distance(a.Position, e.Position) <= a.Spec.MaxRange + 6f
+                        || Graph.HasDirectUnblockedPath(a.CurrentNodeId, e.CurrentNodeId, a.Spec.CanLeapHighGround))
+                    {
+                        alliesReady++;
+                    }
+                }
+                if (alliesReady >= 2)
                 {
                     return e.UnitId;
                 }
@@ -376,8 +410,41 @@ namespace Valkyrie.Simulation.Match
                 if (u.SiegeTimer > 0f)
                 {
                     u.SiegeTimer -= dt;
-                    if (u.SiegeTimer <= 0f) u.IsSieged = false;
+                    if (u.SiegeTimer <= 0f)
+                    {
+                        u.IsSieged = false;
+                        u.SiegeNoTargetTimer = 0f;
+                    }
                 }
+                if (u.IsSieged)
+                {
+                    var visEnemy = FindAnyVisibleEnemyInRange(u, u.Spec.MaxRange);
+                    if (visEnemy == null)
+                    {
+                        u.SiegeNoTargetTimer += dt;
+                        if (u.SiegeNoTargetTimer >= 1.8f)
+                        {
+                            u.IsSieged = false;
+                            u.SiegeTimer = 0f;
+                            u.SiegeNoTargetTimer = 0f;
+                        }
+                    }
+                    else
+                    {
+                        u.SiegeNoTargetTimer = 0f;
+                        if (u.EnergyPercent < 62f && IsRearFlankedClose(u, 7f))
+                        {
+                            u.IsSieged = false;
+                            u.SiegeTimer = 0f;
+                            u.SiegeNoTargetTimer = 0f;
+                        }
+                    }
+                }
+                else
+                {
+                    u.SiegeNoTargetTimer = 0f;
+                }
+
                 if (u.OverdriveTimer > 0f) u.OverdriveTimer = Math.Max(0f, u.OverdriveTimer - dt);
                 if (u.EmpSilencedTimer > 0f) u.EmpSilencedTimer = Math.Max(0f, u.EmpSilencedTimer - dt);
                 if (u.DisruptedAimTimer > 0f) u.DisruptedAimTimer = Math.Max(0f, u.DisruptedAimTimer - dt);
@@ -444,7 +511,8 @@ namespace Valkyrie.Simulation.Match
                 {
                     float prevEnergy = u.Energy;
                     u.Energy = SimMath.Clamp(u.Energy + Config.RepairStationEnergyPerSec * dt, 0f, u.MaxEnergy);
-                    if (u.WasRetreatingToRepair && prevEnergy < Config.RetreatResumeEnergyTarget && u.Energy >= Config.RetreatResumeEnergyTarget)
+                    float resumeTarget = GetCommands(u.Team).Tempo == TempoLevel.FullPush ? 55f : Config.RetreatResumeEnergyTarget;
+                    if (u.WasRetreatingToRepair && prevEnergy < resumeTarget && u.Energy >= resumeTarget)
                     {
                         u.WasRetreatingToRepair = false;
                         u.IsRetreating = false;
@@ -485,24 +553,133 @@ namespace Valkyrie.Simulation.Match
                     }
                 }
 
-                // Primary ranged attack execution (skips if unit just slashed or is retreating)
-                if (!executedMelee && !u.IsRetreating && u.AttackCooldown <= 0f && (!u.IsMoving || u.Spec.MobilityEvasion >= 0.30f || u.IsClosingForMelee))
+                // Primary ranged attack execution (allows opportunistic moving fire with heavy penalty per D-005)
+                if (!executedMelee && !u.IsRetreating && !u.IsLeaping && u.AttackCooldown <= 0f)
                 {
                     if (u.LastActionKind == (int)ActionKind.AttackBarrier && u.LastActionTargetId >= 0)
                     {
                         TryAttackBarrier(u, u.LastActionTargetId);
                     }
-                    else if (u.CurrentTargetUnitId >= 0)
+                    else
                     {
-                        var target = GetUnit(u.CurrentTargetUnitId);
-                        if (target != null && target.IsAlive && SimVec3.Distance(u.Position, target.Position) <= u.Spec.MaxRange
-                            && Graph.HasLineOfSight(u.CurrentNodeId, target.CurrentNodeId))
+                        UnitState target = u.CurrentTargetUnitId >= 0 ? GetUnit(u.CurrentTargetUnitId) : null;
+                        bool validTarget = target != null && target.IsAlive
+                            && SimVec3.Distance(u.Position, target.Position) <= u.Spec.MaxRange
+                            && Graph.HasLineOfSight(u.CurrentNodeId, target.CurrentNodeId);
+                        if (!validTarget && u.IsMoving)
                         {
-                            ExecutePrimaryAttack(u, target);
+                            target = FindAnyVisibleEnemyInRange(u, u.Spec.OptimalRange);
+                            validTarget = target != null;
+                        }
+                        if (validTarget)
+                        {
+                            bool heavyMovingPenalty = u.IsMoving && u.Spec.MobilityEvasion < 0.25f;
+                            ExecutePrimaryAttack(u, target, heavyMovingPenalty);
                         }
                     }
                 }
             }
+
+            ApplyUnitSeparation(dt);
+        }
+
+        private void ApplyUnitSeparation(float dt)
+        {
+            const float minSpacing = 1.7f;
+            float minSq = minSpacing * minSpacing;
+            float pushRate = Math.Min(1f, dt * 8f);
+
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var a = Units[i];
+                if (!a.IsAlive || a.IsLeaping) continue;
+
+                for (int j = i + 1; j < Units.Count; j++)
+                {
+                    var b = Units[j];
+                    if (!b.IsAlive || b.IsLeaping) continue;
+                    if (Math.Abs(a.Position.Y - b.Position.Y) > 1.2f) continue;
+
+                    float dx = a.Position.X - b.Position.X;
+                    float dz = a.Position.Z - b.Position.Z;
+                    float sq = dx * dx + dz * dz;
+                    if (sq >= minSq) continue;
+
+                    float nx, nz, dist;
+                    if (sq < 0.0001f)
+                    {
+                        float ang = a.UnitId * 1.9f;
+                        nx = (float)Math.Cos(ang);
+                        nz = (float)Math.Sin(ang);
+                        dist = 0f;
+                    }
+                    else
+                    {
+                        dist = (float)Math.Sqrt(sq);
+                        nx = dx / dist;
+                        nz = dz / dist;
+                    }
+
+                    float overlap = Math.Min(0.6f, (minSpacing - dist) * pushRate);
+                    if (a.IsSieged && !b.IsSieged)
+                    {
+                        b.Position = ClampArenaPos(new SimVec3(b.Position.X - nx * overlap, b.Position.Y, b.Position.Z - nz * overlap));
+                    }
+                    else if (b.IsSieged && !a.IsSieged)
+                    {
+                        a.Position = ClampArenaPos(new SimVec3(a.Position.X + nx * overlap, a.Position.Y, a.Position.Z + nz * overlap));
+                    }
+                    else
+                    {
+                        float half = overlap * 0.5f;
+                        a.Position = ClampArenaPos(new SimVec3(a.Position.X + nx * half, a.Position.Y, a.Position.Z + nz * half));
+                        b.Position = ClampArenaPos(new SimVec3(b.Position.X - nx * half, b.Position.Y, b.Position.Z - nz * half));
+                    }
+                }
+            }
+        }
+
+        private static SimVec3 ClampArenaPos(SimVec3 p)
+        {
+            p.X = SimMath.Clamp(p.X, -38f, 38f);
+            p.Z = SimMath.Clamp(p.Z, -40f, 40f);
+            return p;
+        }
+
+        private UnitState FindAnyVisibleEnemyInRange(UnitState unit, float maxRange)
+        {
+            UnitState best = null;
+            float bestDist = maxRange;
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var e = Units[i];
+                if (!e.IsAlive || e.Team == unit.Team) continue;
+                float d = SimVec3.Distance(unit.Position, e.Position);
+                if (d <= bestDist && Graph.HasLineOfSight(unit.CurrentNodeId, e.CurrentNodeId))
+                {
+                    bestDist = d;
+                    best = e;
+                }
+            }
+            return best;
+        }
+
+        private bool IsRearFlankedClose(UnitState unit, float radius)
+        {
+            for (int i = 0; i < Units.Count; i++)
+            {
+                var e = Units[i];
+                if (!e.IsAlive || e.Team == unit.Team) continue;
+                if (SimVec3.Distance(unit.Position, e.Position) <= radius)
+                {
+                    SimVec3 dirToEnemy = (e.Position - unit.Position).FlatNormalized;
+                    if (SimVec3.Dot(unit.Forward.FlatNormalized, dirToEnemy) < -0.35f)
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         private void UpdateMeleePursuitMovement(UnitState unit, float dt)
@@ -511,6 +688,22 @@ namespace Valkyrie.Simulation.Match
             if (target == null || !target.IsAlive)
             {
                 unit.IsClosingForMelee = false;
+                return;
+            }
+
+            var targetNode = Graph.GetNode(target.CurrentNodeId);
+            if ((targetNode != null && targetNode.Type == NodeType.RepairStation)
+                || (Math.Abs(target.Position.Y - unit.Position.Y) > 2.2f && !unit.Spec.CanLeapHighGround))
+            {
+                unit.IsClosingForMelee = false;
+                return;
+            }
+
+            // Never clip across active barriers or closed paths while pursuing melee (D-005)
+            if (!Graph.HasDirectUnblockedPath(unit.CurrentNodeId, target.CurrentNodeId, unit.Spec.CanLeapHighGround))
+            {
+                unit.IsClosingForMelee = false;
+                StartNextMoveStep(unit, target.CurrentNodeId, avoidEnemyDanger: false);
                 return;
             }
 
@@ -524,7 +717,7 @@ namespace Valkyrie.Simulation.Match
                 float speed = unit.Spec.MoveSpeed * 1.24f * (unit.TacticalPulseBuffTimer > 0f ? 1.18f : 1.0f);
                 SimVec3 dir = (target.Position - unit.Position).Normalized;
                 float stepDist = Math.Min(dist - desiredGap, speed * dt);
-                unit.Position = unit.Position + dir * stepDist;
+                unit.Position = ClampArenaPos(unit.Position + dir * stepDist);
                 unit.CurrentNodeId = FindClosestNodeId(unit.Position);
             }
             else
@@ -534,7 +727,7 @@ namespace Valkyrie.Simulation.Match
                 var right = new SimVec3(-unit.Forward.Z, 0f, unit.Forward.X).FlatNormalized;
                 SimVec3 orbitPos = target.Position - unit.Forward * desiredGap + right * ((float)Math.Sin(unit.StrafePhase) * 1.4f);
                 orbitPos.Y = target.Position.Y;
-                unit.Position = SimVec3.Lerp(unit.Position, orbitPos, SimMath.Clamp01(dt * 6f));
+                unit.Position = ClampArenaPos(SimVec3.Lerp(unit.Position, orbitPos, SimMath.Clamp01(dt * 6f)));
                 unit.CurrentNodeId = FindClosestNodeId(unit.Position);
             }
         }
@@ -570,7 +763,7 @@ namespace Valkyrie.Simulation.Match
         {
             for (int i = 0; i < Units.Count; i++)
             {
-                if (Units[i].IsAlive) RunAiDecisionForUnit(Units[i]);
+                if (Units[i].IsAlive && !Units[i].IsLeaping) RunAiDecisionForUnit(Units[i]);
             }
         }
 
@@ -617,13 +810,32 @@ namespace Valkyrie.Simulation.Match
                     break;
 
                 case ActionKind.CloseInForMelee:
+                {
                     unit.IsSieged = false;
                     unit.IsRetreating = false;
-                    unit.IsMoving = false;
-                    unit.IsClosingForMelee = true;
                     unit.MeleeTargetUnitId = decision.TargetUnitId;
                     unit.CurrentTargetUnitId = decision.TargetUnitId;
+                    Graph.ReleaseUnitSlots(unit.UnitId);
+                    unit.AssignedSlotId = -1;
+
+                    var meleeTarget = GetUnit(decision.TargetUnitId);
+                    if (meleeTarget != null && meleeTarget.IsAlive &&
+                        (!Graph.HasDirectUnblockedPath(unit.CurrentNodeId, meleeTarget.CurrentNodeId, unit.Spec.CanLeapHighGround)
+                         || Math.Abs(meleeTarget.Position.Y - unit.Position.Y) > 1.2f))
+                    {
+                        unit.IsClosingForMelee = false;
+                        if (!unit.IsMoving || unit.DestinationNodeId != meleeTarget.CurrentNodeId)
+                        {
+                            StartNextMoveStep(unit, meleeTarget.CurrentNodeId, avoidEnemyDanger: false);
+                        }
+                    }
+                    else
+                    {
+                        unit.IsMoving = false;
+                        unit.IsClosingForMelee = true;
+                    }
                     break;
+                }
 
                 case ActionKind.EvadeAndSeekCover:
                     ExecuteJetDodgeAndSeekCover(unit, decision);
@@ -642,6 +854,7 @@ namespace Valkyrie.Simulation.Match
                     unit.IsSieged = false;
                     unit.CurrentTargetUnitId = -1;
                     unit.MeleeTargetUnitId = -1;
+                    TryTriggerDisengageDodge(unit);
                     if (unit.CurrentNodeId != decision.TargetNodeId && (!unit.IsMoving || unit.DestinationNodeId != decision.TargetNodeId))
                     {
                         StartNextMoveStep(unit, decision.TargetNodeId, avoidEnemyDanger: true);
@@ -661,17 +874,61 @@ namespace Valkyrie.Simulation.Match
                     break;
 
                 case ActionKind.CastSkill:
-                    unit.IsRetreating = false;
+                    if (!unit.WasRetreatingToRepair && GetCommands(unit.Team).Tempo != TempoLevel.EmergencyRetreat)
+                    {
+                        unit.IsRetreating = false;
+                    }
                     ExecuteSkill(unit, decision);
                     break;
             }
+        }
+
+        private void TryTriggerDisengageDodge(UnitState unit)
+        {
+            if (unit.DodgeCooldown > 0f || unit.IsSieged || unit.IsLeaping) return;
+            if (unit.Energy <= Config.JetDodgeEnergyCost + 8f) return;
+
+            bool underThreat = unit.RecentDamageTaken >= 8f || unit.IncomingAttackersCount >= 2;
+            if (!underThreat)
+            {
+                for (int i = 0; i < Units.Count; i++)
+                {
+                    var e = Units[i];
+                    if (e.IsAlive && e.Team != unit.Team && SimVec3.Distance(unit.Position, e.Position) < 9.5f)
+                    {
+                        underThreat = true;
+                        break;
+                    }
+                }
+            }
+            if (!underThreat) return;
+
+            unit.DodgeCooldown = Config.JetDodgeCooldown * (unit.Spec.MobilityEvasion < 0.10f ? 1.65f : 1.0f);
+            unit.DodgeEvasionTimer = Config.JetDodgeDuration;
+            if (unit.OverdriveTimer <= 0f)
+            {
+                unit.Energy = Math.Max(4f, unit.Energy - Config.JetDodgeEnergyCost);
+            }
+            unit.RecentDamageTaken *= 0.35f;
+            unit.Stats.DodgesPerformed++;
+
+            Events.Emit(new SimEvent
+            {
+                Timestamp = MatchTime,
+                Type = SimEventType.UnitDodged,
+                Team = unit.Team,
+                SourceUnitId = unit.UnitId,
+                FromPos = unit.Position,
+                ToPos = unit.Position,
+                Message = $"{unit.Spec.DisplayName} 脱离喷射闪避"
+            });
         }
 
         private void ExecuteJetDodgeAndSeekCover(UnitState unit, UtilityDecision decision)
         {
             unit.IsSieged = false;
             unit.IsClosingForMelee = false;
-            unit.DodgeCooldown = Config.JetDodgeCooldown;
+            unit.DodgeCooldown = Config.JetDodgeCooldown * (unit.Spec.MobilityEvasion < 0.10f ? 1.65f : 1.0f);
             unit.DodgeEvasionTimer = Config.JetDodgeDuration;
             if (unit.OverdriveTimer <= 0f)
             {
@@ -707,7 +964,7 @@ namespace Valkyrie.Simulation.Match
                 {
                     var lateral = new SimVec3(-threatDir.Z, 0f, threatDir.X).FlatNormalized;
                     float sign = Rng.NextFloat01() > 0.5f ? 1f : -1f;
-                    dodgeTarget = unit.Position + lateral * (3.2f * sign);
+                    dodgeTarget = ClampArenaPos(unit.Position + lateral * (3.2f * sign));
                 }
 
                 unit.MoveStartPos = unit.Position;
@@ -754,7 +1011,16 @@ namespace Valkyrie.Simulation.Match
             Graph.ReleaseUnitSlots(unit.UnitId);
             var threatDir = unit.Team == TeamSide.Attacker ? new SimVec3(0f, 0f, 1f) : new SimVec3(0f, 0f, -1f);
             var slot = Graph.ReserveSlot(nextNodeId, unit.UnitId, threatDir);
-            SimVec3 targetPos = slot != null ? slot.Position : nextNode.Position;
+            SimVec3 targetPos;
+            if (slot != null)
+            {
+                targetPos = slot.Position;
+            }
+            else
+            {
+                float angle = unit.UnitId * 2.3999632f;
+                targetPos = nextNode.Position + new SimVec3((float)Math.Cos(angle) * 2.2f, 0f, (float)Math.Sin(angle) * 2.2f);
+            }
 
             unit.AssignedSlotId = slot != null ? slot.SlotId : -1;
             unit.DestinationNodeId = destinationNodeId;
@@ -810,11 +1076,33 @@ namespace Valkyrie.Simulation.Match
             return bestId;
         }
 
+        private bool HasProtectCoreAura(UnitState target)
+        {
+            var cmd = GetCommands(target.Team);
+            if (cmd.Synergy != SynergyPolicy.ProtectCore || cmd.CoreAnchorUnitId < 0) return false;
+            if (target.UnitId == cmd.CoreAnchorUnitId)
+            {
+                for (int i = 0; i < Units.Count; i++)
+                {
+                    var a = Units[i];
+                    if (a.IsAlive && a.Team == target.Team && a.UnitId != target.UnitId
+                        && SimVec3.Distance(a.Position, target.Position) <= 12f)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            var core = GetUnit(cmd.CoreAnchorUnitId);
+            return core != null && core.IsAlive && SimVec3.Distance(target.Position, core.Position) <= 12f;
+        }
+
         private void ExecuteMeleeAttack(UnitState attacker, UnitState target)
         {
             attacker.Forward = (target.Position - attacker.Position).FlatNormalized;
-            attacker.MeleeCooldown = attacker.Spec.MeleeInterval;
-            attacker.AttackCooldown = Math.Max(attacker.AttackCooldown, attacker.Spec.MeleeInterval * 0.6f);
+            float interval = attacker.Spec.MeleeInterval * (attacker.TacticalPulseBuffTimer > 0f ? 0.85f : 1.0f);
+            attacker.MeleeCooldown = interval;
+            attacker.AttackCooldown = Math.Max(attacker.AttackCooldown, interval * 0.6f);
             attacker.LastMeleeSlashTime = MatchTime;
             attacker.Stats.MeleeHitsLanded++;
 
@@ -823,7 +1111,8 @@ namespace Valkyrie.Simulation.Match
                 target.DisruptedAimTimer = Math.Max(target.DisruptedAimTimer, attacker.Spec.MeleeDisruptDuration);
             }
 
-            var dmg = CombatResolver.ComputeDamage(attacker, target, attacker.Spec.MeleePower, Graph, Config, isMelee: true);
+            var dmg = CombatResolver.ComputeDamage(attacker, target, attacker.Spec.MeleePower, Graph, Config,
+                isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target));
             CombatResolver.ApplyEnergyDamage(attacker, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
 
             Events.Emit(new SimEvent
@@ -841,16 +1130,17 @@ namespace Valkyrie.Simulation.Match
             if (ejected) HandleUnitEjection(attacker, target);
         }
 
-        private void ExecutePrimaryAttack(UnitState attacker, UnitState target)
+        private void ExecutePrimaryAttack(UnitState attacker, UnitState target, bool isMovingFirePenalty = false)
         {
             attacker.Forward = (target.Position - attacker.Position).FlatNormalized;
-            attacker.AttackCooldown = attacker.Spec.FireInterval;
+            attacker.AttackCooldown = attacker.Spec.FireInterval * (attacker.TacticalPulseBuffTimer > 0f ? 0.85f : 1.0f);
             if (attacker.Spec.PrimaryAttackEnergyCost > 0f && attacker.OverdriveTimer <= 0f)
             {
                 attacker.Energy = Math.Max(1f, attacker.Energy - attacker.Spec.PrimaryAttackEnergyCost);
             }
 
-            var dmg = CombatResolver.ComputeDamage(attacker, target, attacker.Spec.BaseFirepower, Graph, Config, isMelee: false);
+            var dmg = CombatResolver.ComputeDamage(attacker, target, attacker.Spec.BaseFirepower, Graph, Config,
+                isMelee: false, isMovingFirePenalty: isMovingFirePenalty, hasProtectCoreAura: HasProtectCoreAura(target));
             CombatResolver.ApplyEnergyDamage(attacker, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
 
             Events.Emit(new SimEvent
@@ -912,20 +1202,26 @@ namespace Valkyrie.Simulation.Match
                     var target = GetUnit(decision.TargetUnitId);
                     if (target != null && target.IsAlive)
                     {
+                        Graph.ReleaseUnitSlots(caster.UnitId);
+                        caster.AssignedSlotId = -1;
+
                         // Physically dash right into melee range of the target!
                         SimVec3 dir = (target.Position - caster.Position).FlatNormalized;
+                        SimVec3 impactCenter = target.Position;
+                        int primaryId = target.UnitId;
                         caster.Forward = dir;
-                        caster.Position = target.Position - dir * 2.5f;
-                        caster.Position.Y = target.Position.Y;
+                        caster.Position = ClampArenaPos(new SimVec3(impactCenter.X - dir.X * 2.5f, impactCenter.Y, impactCenter.Z - dir.Z * 2.5f));
                         caster.CurrentNodeId = target.CurrentNodeId;
                         caster.IsMoving = false;
+                        caster.IsLeaping = false;
                         caster.IsClosingForMelee = true;
-                        caster.MeleeTargetUnitId = target.UnitId;
+                        caster.MeleeTargetUnitId = primaryId;
                         caster.LastMeleeSlashTime = MatchTime;
                         caster.Stats.MeleeHitsLanded++;
-                        targetPos = target.Position;
+                        targetPos = impactCenter;
 
-                        var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config, extraTracking: 0.25f, isMelee: true);
+                        var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config,
+                            extraTracking: 0.25f, isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target));
                         CombatResolver.ApplyEnergyDamage(caster, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
 
                         Events.Emit(new SimEvent
@@ -934,13 +1230,40 @@ namespace Valkyrie.Simulation.Match
                             Type = SimEventType.MeleeSlash,
                             Team = caster.Team,
                             SourceUnitId = caster.UnitId,
-                            TargetUnitId = target.UnitId,
+                            TargetUnitId = primaryId,
                             FromPos = caster.Position,
-                            ToPos = target.Position,
+                            ToPos = impactCenter,
                             Value = dmg.FinalDamage
                         });
 
                         if (ejected) HandleUnitEjection(caster, target);
+
+                        // AoE pulse slash splash to nearby enemies within skill.Radius (GDD §4.2 & D-005)
+                        for (int i = 0; i < Units.Count; i++)
+                        {
+                            var other = Units[i];
+                            if (!other.IsAlive || other.Team == caster.Team || other.UnitId == primaryId) continue;
+                            if (Math.Abs(other.Position.Y - caster.Position.Y) > 2.2f) continue;
+                            if (SimVec3.Distance(other.Position, impactCenter) > skill.Radius) continue;
+
+                            var splashDmg = CombatResolver.ComputeDamage(caster, other, skill.Power * 0.58f, Graph, Config,
+                                extraTracking: 0.25f, isMelee: true, hasProtectCoreAura: HasProtectCoreAura(other));
+                            CombatResolver.ApplyEnergyDamage(caster, other, splashDmg.FinalDamage, MatchTime, Events, out bool splashEjected);
+
+                            Events.Emit(new SimEvent
+                            {
+                                Timestamp = MatchTime,
+                                Type = SimEventType.MeleeSlash,
+                                Team = caster.Team,
+                                SourceUnitId = caster.UnitId,
+                                TargetUnitId = other.UnitId,
+                                FromPos = caster.Position,
+                                ToPos = other.Position,
+                                Value = splashDmg.FinalDamage
+                            });
+
+                            if (splashEjected) HandleUnitEjection(caster, other);
+                        }
                     }
                     break;
                 }
@@ -950,13 +1273,17 @@ namespace Valkyrie.Simulation.Match
                     var target = GetUnit(decision.TargetUnitId);
                     if (target != null && target.IsAlive)
                     {
-                        // Leap behind/beside target into melee strike range & disrupt aim!
-                        SimVec3 dir = (target.Position - caster.Position).FlatNormalized;
-                        caster.Forward = dir;
-                        caster.Position = target.Position - dir * 2.4f;
-                        caster.Position.Y = target.Position.Y;
+                        Graph.ReleaseUnitSlots(caster.UnitId);
+                        caster.AssignedSlotId = -1;
+
+                        // Leap behind target into melee strike range to naturally trigger rear-flank & disrupt aim (D-005)
+                        SimVec3 landPos = target.Position - target.Forward.FlatNormalized * 2.3f;
+                        landPos.Y = target.Position.Y;
+                        caster.Position = ClampArenaPos(landPos);
+                        caster.Forward = (target.Position - caster.Position).FlatNormalized;
                         caster.CurrentNodeId = target.CurrentNodeId;
                         caster.IsMoving = false;
+                        caster.IsLeaping = false;
                         caster.IsClosingForMelee = true;
                         caster.MeleeTargetUnitId = target.UnitId;
                         caster.LastMeleeSlashTime = MatchTime;
@@ -964,7 +1291,8 @@ namespace Valkyrie.Simulation.Match
                         targetPos = target.Position;
 
                         target.DisruptedAimTimer = Math.Max(target.DisruptedAimTimer, skill.Duration);
-                        var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config, isMelee: true);
+                        var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config,
+                            isMelee: true, hasProtectCoreAura: HasProtectCoreAura(target));
                         CombatResolver.ApplyEnergyDamage(caster, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
 
                         Events.Emit(new SimEvent
@@ -988,6 +1316,7 @@ namespace Valkyrie.Simulation.Match
                 {
                     caster.IsSieged = true;
                     caster.SiegeTimer = skill.Duration;
+                    caster.SiegeNoTargetTimer = 0f;
                     caster.IsMoving = false;
                     break;
                 }
@@ -1000,7 +1329,8 @@ namespace Valkyrie.Simulation.Match
                         targetPos = target.Position;
                         caster.Forward = (target.Position - caster.Position).FlatNormalized;
                         target.ArmorBreakMarkTimer = Math.Max(target.ArmorBreakMarkTimer, skill.Duration);
-                        var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config, extraArmorPen: 0.30f, isMelee: false);
+                        var dmg = CombatResolver.ComputeDamage(caster, target, skill.Power, Graph, Config,
+                            extraArmorPen: 0.30f, isMelee: false, hasProtectCoreAura: HasProtectCoreAura(target));
                         CombatResolver.ApplyEnergyDamage(caster, target, dmg.FinalDamage, MatchTime, Events, out bool ejected);
                         if (ejected) HandleUnitEjection(caster, target);
                     }
@@ -1037,6 +1367,8 @@ namespace Valkyrie.Simulation.Match
                         if (ally.IsAlive && ally.Team == caster.Team && SimVec3.Distance(ally.Position, caster.Position) <= skill.Radius)
                         {
                             ally.TacticalPulseBuffTimer = Math.Max(ally.TacticalPulseBuffTimer, skill.Duration);
+                            ally.AttackCooldown *= 0.85f;
+                            ally.MeleeCooldown *= 0.85f;
                         }
                     }
                     break;
@@ -1091,7 +1423,9 @@ namespace Valkyrie.Simulation.Match
             unit.IsAlive = true;
             unit.Energy = unit.MaxEnergy;
             unit.RecentDamageTaken = 0f;
+            unit.RecentAttackerMask = 0UL;
             unit.IncomingAttackersCount = 0;
+            unit.SiegeNoTargetTimer = 0f;
             unit.CurrentNodeId = spawnId;
             unit.DestinationNodeId = spawnId;
             unit.NextStepNodeId = spawnId;
@@ -1118,6 +1452,19 @@ namespace Valkyrie.Simulation.Match
                 ToPos = unit.Position,
                 Message = $"{unit.Spec.DisplayName} 增援就位"
             });
+        }
+
+        private static float ComputeCaptureStackFactor(int count)
+        {
+            switch (count)
+            {
+                case 0: return 0f;
+                case 1: return 1.0f;
+                case 2: return 1.65f;
+                case 3: return 2.15f;
+                case 4: return 2.50f;
+                default: return 2.80f;
+            }
         }
 
         private bool UpdateCapturePoint(CapturePointState point, float dt)
@@ -1150,11 +1497,24 @@ namespace Valkyrie.Simulation.Match
 
             if (atk > 0 && def == 0)
             {
-                point.AttackerProgress = SimMath.Clamp(point.AttackerProgress + atk * Config.CaptureRatePerUnit * dt, 0f, 100f);
+                float rate = ComputeCaptureStackFactor(atk) * Config.CaptureRatePerUnit;
+                point.AttackerProgress = SimMath.Clamp(point.AttackerProgress + rate * dt, 0f, 100f);
             }
             else if (def > 0 && atk == 0)
             {
-                point.AttackerProgress = SimMath.Clamp(point.AttackerProgress - def * Config.CaptureRatePerUnit * dt, 0f, 100f);
+                float rate = ComputeCaptureStackFactor(def) * Config.CaptureRatePerUnit;
+                point.AttackerProgress = SimMath.Clamp(point.AttackerProgress - rate * dt, 0f, 100f);
+            }
+            else if (atk == 0 && def == 0 && point.AttackerProgress > 0f && point.AttackerProgress < 100f)
+            {
+                if (point.Owner == TeamSide.Attacker)
+                {
+                    point.AttackerProgress = Math.Min(100f, point.AttackerProgress + Config.CaptureDecayRate * dt);
+                }
+                else
+                {
+                    point.AttackerProgress = Math.Max(0f, point.AttackerProgress - Config.CaptureDecayRate * dt);
+                }
             }
 
             TeamSide prevOwner = point.Owner;
@@ -1183,6 +1543,10 @@ namespace Valkyrie.Simulation.Match
         {
             if (cmd.Tempo == TempoLevel.EmergencyRetreat)
             {
+                int repairNodeId = cmd.Team == TeamSide.Attacker
+                    ? GreyboxSector01MapFactory.NodeAttackerRepair
+                    : GreyboxSector01MapFactory.NodeDefenderRepair;
+
                 bool anyAlive = false;
                 bool allRecovered = true;
                 for (int i = 0; i < Units.Count; i++)
@@ -1190,7 +1554,25 @@ namespace Valkyrie.Simulation.Match
                     var u = Units[i];
                     if (!u.IsAlive || u.Team != cmd.Team || u.HoldRearguardOverride) continue;
                     anyAlive = true;
-                    if (u.IsInCombat(MatchTime) || u.EnergyPercent < Config.RetreatRecoveryEnergyTarget)
+
+                    bool atRepair = u.CurrentNodeId == repairNodeId;
+                    bool threatenedNearby = false;
+                    if (!atRepair)
+                    {
+                        for (int j = 0; j < Units.Count; j++)
+                        {
+                            var e = Units[j];
+                            if (e.IsAlive && e.Team != cmd.Team
+                                && SimVec3.Distance(u.Position, e.Position) <= 18f
+                                && Graph.HasLineOfSight(u.CurrentNodeId, e.CurrentNodeId))
+                            {
+                                threatenedNearby = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (u.IsInCombat(MatchTime) || u.EnergyPercent < Config.RetreatRecoveryEnergyTarget || (!atRepair && threatenedNearby))
                     {
                         allRecovered = false;
                         break;

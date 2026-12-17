@@ -90,6 +90,17 @@ namespace Valkyrie.Simulation.Core
         public static float Clamp01(float value) => Clamp(value, 0f, 1f);
 
         public static float Lerp(float a, float b, float t) => a + (b - a) * Clamp01(t);
+
+        public static int PopCount(ulong value)
+        {
+            int count = 0;
+            while (value != 0UL)
+            {
+                value &= value - 1UL;
+                count++;
+            }
+            return count;
+        }
     }
 
     /// <summary>

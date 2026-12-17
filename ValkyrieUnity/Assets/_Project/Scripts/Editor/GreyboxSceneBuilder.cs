@@ -72,13 +72,13 @@ namespace Valkyrie.Editor
                 world.Tick(0.05f);
             }
 
-            string summary = $"[Valkyrie Headless] Time={world.MatchTime:F1}s | Winner={world.Winner} | Tickets={world.AttackerTickets} | " +
+            string summary = $"[Valkyrie Headless 5v5] Time={world.MatchTime:F1}s | Winner={world.Winner} | Tickets={world.AttackerTickets}/{world.Config.AttackerStartingTickets} | " +
                              $"PointA={world.PointA.AttackerProgress:F0}% | PointB={world.PointB.AttackerProgress:F0}%";
             Debug.Log(summary);
             for (int i = 0; i < world.Units.Count; i++)
             {
                 var u = world.Units[i];
-                Debug.Log($"  {u.Team} {u.Spec.DisplayName}: Dmg={u.Stats.EffectiveDamageDealt:F0}, Ejections={u.Stats.EjectionsCaused}/{u.Stats.TimesEjected}, Airdrops={u.Stats.AirdropsSecured}, Retreats={u.Stats.SuccessfulRetreats}, Cap={u.Stats.CaptureSeconds:F1}s");
+                Debug.Log($"  {u.Team} {u.Spec.DisplayName}: Dmg={u.Stats.EffectiveDamageDealt:F0}, Melee={u.Stats.MeleeHitsLanded}, Dodges={u.Stats.DodgesPerformed}, Ejections={u.Stats.EjectionsCaused}/{u.Stats.TimesEjected}, Airdrops={u.Stats.AirdropsSecured}, Retreats={u.Stats.SuccessfulRetreats}, Cap={u.Stats.CaptureSeconds:F1}s");
             }
         }
     }

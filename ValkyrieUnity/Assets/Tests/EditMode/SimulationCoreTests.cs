@@ -51,10 +51,10 @@ namespace Valkyrie.Tests.EditMode
             world.EnableDefenderCoachAI = false;
             int startTickets = world.AttackerTickets;
 
-            var attacker = world.Units[0];
-            var defender = world.Units[4];
-            Assert.AreEqual(TeamSide.Attacker, attacker.Team);
-            Assert.AreEqual(TeamSide.Defender, defender.Team);
+            var attacker = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var defender = FindUnit(world, TeamSide.Defender, DesignDirection.Bastion);
+            Assert.IsNotNull(attacker);
+            Assert.IsNotNull(defender);
 
             // Place defender in LOS of attacker and bring attacker energy low
             attacker.Energy = 2f;
@@ -83,8 +83,9 @@ namespace Valkyrie.Tests.EditMode
         {
             var world = new SimWorld(seed: 202);
             var cmd = world.AttackerCommands;
-            var skirmisher = world.Units[1]; // Valk-02 Skirmisher
-            var assault = world.Units[0];    // Valk-01 Assault
+            var skirmisher = FindUnit(world, TeamSide.Attacker, DesignDirection.Skirmisher);
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var enemyTarget = FindUnit(world, TeamSide.Defender, DesignDirection.Bastion);
 
             // Switch Skirmisher to SpecialA (Airdrop Hunter - detached)
             Assert.IsTrue(cmd.TrySetUnitStance(skirmisher, StanceSlot.SpecialA, world.Config));
@@ -100,7 +101,7 @@ namespace Valkyrie.Tests.EditMode
             Assert.IsTrue(assaultDir.HoldOutsideChoke);
 
             // Layer 3: Synergy window overrides non-detached Assault, but NOT detached Skirmisher
-            cmd.TriggerSynergyWindow(targetUnitId: world.Units[4].UnitId, world.Config);
+            cmd.TriggerSynergyWindow(targetUnitId: enemyTarget.UnitId, world.Config);
             skirmDir = CommandPriorityResolver.Resolve(skirmisher, cmd, world.Graph, world.Config, airdropActive: true);
             assaultDir = CommandPriorityResolver.Resolve(assault, cmd, world.Graph, world.Config, airdropActive: true);
             Assert.IsTrue(assaultDir.IsInSynergyOverrideWindow);
@@ -165,6 +166,8 @@ namespace Valkyrie.Tests.EditMode
 
             Assert.IsFalse(graph.HasLineOfSight(GreyboxSector01MapFactory.NodeChokeA, GreyboxSector01MapFactory.NodeCaptureA),
                 "Active barrier must sever direct fire LOS between Choke A and Capture A.");
+            Assert.IsTrue(graph.HasLineOfSight(GreyboxSector01MapFactory.NodeHighGroundA, GreyboxSector01MapFactory.NodeChokeA),
+                "High Ground (4m) should still have line of sight over ground-level energy barriers (3.6m).");
             Assert.IsTrue(graph.TryGetNextStep(GreyboxSector01MapFactory.NodeChokeA, GreyboxSector01MapFactory.NodeCaptureA, false, out int nextStep, out _, out _));
             Assert.AreNotEqual(GreyboxSector01MapFactory.NodeCaptureA, nextStep,
                 "Pathfinding must detour around active Choke A barrier instead of walking straight through it.");
@@ -181,8 +184,8 @@ namespace Valkyrie.Tests.EditMode
             var world = new SimWorld(seed: 515);
             world.EnableDefenderCoachAI = false;
 
-            var assault = world.Units[0];
-            var skirmisher = world.Units[1];
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var skirmisher = FindUnit(world, TeamSide.Attacker, DesignDirection.Skirmisher);
             assault.IsMoving = false;
             assault.Energy = 20f;
             assault.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
@@ -216,8 +219,8 @@ namespace Valkyrie.Tests.EditMode
             var world = new SimWorld(seed: 616);
             world.EnableDefenderCoachAI = false;
 
-            var assault = world.Units[0]; // Valk-01 Assault
-            var enemySupport = world.Units[6]; // Defender Support
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var enemySupport = FindUnit(world, TeamSide.Defender, DesignDirection.Support);
 
             assault.IsMoving = false;
             assault.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
@@ -255,7 +258,7 @@ namespace Valkyrie.Tests.EditMode
             var world = new SimWorld(seed: 717);
             world.EnableDefenderCoachAI = false;
 
-            var assault = world.Units[0];
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
             assault.IsMoving = false;
             assault.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
             assault.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeChokeA).Position;
@@ -265,14 +268,21 @@ namespace Valkyrie.Tests.EditMode
             Assert.IsTrue(assault.WasRetreatingToRepair && assault.IsRetreating,
                 "Low-energy unit below caution threshold must decisively disengage to Repair Station.");
 
-            // Tick 16 seconds -> should safely reach repair station and recover above 70%
+            // Tick 16 seconds -> should safely reach repair station and recover above 70% before re-engaging
+            float maxEnergyRecovered = 0f;
             for (int i = 0; i < 320; i++)
             {
                 world.Tick(0.05f);
+                if (assault.EnergyPercent > maxEnergyRecovered)
+                {
+                    maxEnergyRecovered = assault.EnergyPercent;
+                }
             }
 
             Assert.IsTrue(assault.IsAlive, "Retreating unit should survive disengagement.");
-            Assert.GreaterOrEqual(assault.EnergyPercent, 70f,
+            Assert.GreaterOrEqual(assault.Stats.SuccessfulRetreats, 1,
+                "Retreating unit should complete recovery at Repair Station.");
+            Assert.GreaterOrEqual(maxEnergyRecovered, 70f,
                 "Retreating unit should reach Repair Station and recover above resume threshold.");
         }
 
@@ -282,7 +292,7 @@ namespace Valkyrie.Tests.EditMode
             var world = new SimWorld(seed: 818);
             world.EnableDefenderCoachAI = false;
 
-            var skirmisher = world.Units[1];
+            var skirmisher = FindUnit(world, TeamSide.Attacker, DesignDirection.Skirmisher);
             skirmisher.IsMoving = false;
             skirmisher.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
             skirmisher.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeChokeA).Position;
@@ -297,7 +307,236 @@ namespace Valkyrie.Tests.EditMode
         }
 
         [Test]
-        public void HeadlessMatchSmokeTest_Full4v4SimulationRunsCleanly()
+        public void SquadSize_DefaultMatchIsFull5v5WithAllFiveArchetypes()
+        {
+            var world = new SimWorld(seed: 909);
+            Assert.AreEqual(10, world.Units.Count, "Default match must spawn 5v5 (10 units).");
+
+            var atkDirs = new HashSet<DesignDirection>();
+            var defDirs = new HashSet<DesignDirection>();
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                var u = world.Units[i];
+                if (u.Team == TeamSide.Attacker) atkDirs.Add(u.Spec.Direction);
+                else if (u.Team == TeamSide.Defender) defDirs.Add(u.Spec.Direction);
+            }
+
+            Assert.AreEqual(5, atkDirs.Count, "Attacker 5v5 squad must contain all 5 archetypes.");
+            Assert.AreEqual(5, defDirs.Count, "Defender 5v5 squad must contain all 5 archetypes.");
+            Assert.AreEqual(30, world.Config.AttackerStartingTickets, "5v5 default starting tickets should be 30.");
+        }
+
+        [Test]
+        public void FocusFireCounter_TracksDistinctAttackersNotSingleFastShooter()
+        {
+            var bus = new SimEventBus();
+            var shooter1 = MakeUnit(1, TeamSide.Attacker, PrototypeRosterFactory.CreateSkirmisher(), new SimVec3(0f, 0f, 0f));
+            var shooter2 = MakeUnit(2, TeamSide.Attacker, PrototypeRosterFactory.CreateAssault(), new SimVec3(2f, 0f, 0f));
+            var target = MakeUnit(6, TeamSide.Defender, PrototypeRosterFactory.CreateBastion(), new SimVec3(0f, 0f, 5f));
+
+            // Same shooter hits 3 times -> IncomingAttackersCount stays 1
+            for (int i = 0; i < 3; i++)
+            {
+                CombatResolver.ApplyEnergyDamage(shooter1, target, 3f, i * 0.5f, bus, out _);
+            }
+            Assert.AreEqual(1, target.IncomingAttackersCount, "Repeated hits from one shooter must not inflate distinct attacker count.");
+
+            // Second distinct attacker hits -> IncomingAttackersCount rises to 2
+            CombatResolver.ApplyEnergyDamage(shooter2, target, 3f, 1.0f, bus, out _);
+            Assert.AreEqual(2, target.IncomingAttackersCount, "Two distinct attackers must yield IncomingAttackersCount == 2.");
+        }
+
+        [Test]
+        public void AssaultBurstDash_AppliesAoeSplashAndRespectsElevation()
+        {
+            var world = new SimWorld(seed: 1010);
+            world.EnableDefenderCoachAI = false;
+
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var def1 = FindUnit(world, TeamSide.Defender, DesignDirection.Skirmisher);
+            var def2 = FindUnit(world, TeamSide.Defender, DesignDirection.Commander);
+            var defHigh = FindUnit(world, TeamSide.Defender, DesignDirection.Support);
+
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                var u = world.Units[i];
+                if (u != assault && u != def1 && u != def2 && u != defHigh)
+                {
+                    u.IsAlive = false;
+                    u.RespawnTimer = 999f;
+                }
+            }
+
+            assault.IsMoving = false;
+            assault.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
+            assault.Position = new SimVec3(-18f, 0f, 2f);
+            assault.Energy = 100f;
+
+            def1.IsMoving = false;
+            def1.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            def1.Position = new SimVec3(-18f, 0f, 9f);
+            def1.Energy = 100f;
+
+            def2.IsMoving = false;
+            def2.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            def2.Position = new SimVec3(-15.5f, 0f, 9.5f); // Within 5.5m AoE splash
+            def2.Energy = 100f;
+
+            defHigh.IsMoving = false;
+            defHigh.CurrentNodeId = GreyboxSector01MapFactory.NodeHighGroundA;
+            defHigh.Position = new SimVec3(-17f, 4.0f, 10f); // Elevated 4m high ground -> unreachable by Assault
+            defHigh.Energy = 100f;
+            defHigh.EmpSilencedTimer = 5f;
+
+            world.RunAiDecisionPass();
+            world.Tick(0.05f);
+
+            Assert.Less(def1.Energy, 100f, "Primary dash target should take burst damage.");
+            Assert.Less(def2.Energy, 100f, "Nearby grounded enemy within 5.5m radius should take AoE slash splash.");
+            Assert.Less(defHigh.LastDamagedTime, 0f, "Elevated target above 2.2m must not take damage from ground Assault dash splash.");
+            Assert.AreEqual(100f, defHigh.Energy, 0.01f, "Elevated target above 2.2m must not be hit by ground Assault dash splash.");
+        }
+
+        [Test]
+        public void MeleePursuit_RespectsActiveBarrierAndReleasesCoverSlot()
+        {
+            var world = new SimWorld(seed: 1111);
+            world.EnableDefenderCoachAI = false;
+
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var defSupport = FindUnit(world, TeamSide.Defender, DesignDirection.Support);
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                var u = world.Units[i];
+                if (u != assault && u != defSupport)
+                {
+                    u.IsAlive = false;
+                    u.RespawnTimer = 999f;
+                }
+            }
+
+            assault.IsMoving = false;
+            assault.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
+            assault.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeChokeA).Position;
+            assault.IsClosingForMelee = true;
+            assault.MeleeTargetUnitId = defSupport.UnitId;
+            var oldSlot = world.Graph.ReserveSlot(GreyboxSector01MapFactory.NodeChokeA, assault.UnitId, new SimVec3(0f, 0f, 1f));
+            assault.AssignedSlotId = oldSlot.SlotId;
+
+            defSupport.IsMoving = false;
+            defSupport.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            defSupport.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeCaptureA).Position;
+
+            // Activate Choke A barrier separating Assault and Support
+            var barrier = world.Graph.GetBarrier(GreyboxSector01MapFactory.BarrierChokeA);
+            barrier.Activate(TeamSide.Defender, ownerUnitId: 99, hp: 50f, duration: 10f);
+
+            world.Tick(0.05f);
+            Assert.IsFalse(assault.IsClosingForMelee, "Melee pursuit must abort direct straight-line charge when blocked by an active barrier.");
+
+            // Check CoverSlot release when entering CloseInForMelee
+            barrier.Deactivate();
+            world.RunAiDecisionPass();
+            if (assault.IsClosingForMelee)
+            {
+                Assert.AreEqual(-1, assault.AssignedSlotId, "Entering melee pursuit must release previous CoverSlot.");
+            }
+        }
+
+        [Test]
+        public void CapturePoint_DiminishingReturnsAndOwnerDecay()
+        {
+            var world = new SimWorld(seed: 1212);
+            world.EnableDefenderCoachAI = false;
+
+            // Keep all units out of Capture A initially, except test attackers
+            var capAPos = world.Graph.GetNode(GreyboxSector01MapFactory.NodeCaptureA).Position;
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                world.Units[i].IsAlive = false;
+                world.Units[i].RespawnTimer = 999f;
+            }
+
+            // 1 attacker for 1s -> +4.5%
+            var atk1 = world.Units[0];
+            atk1.IsAlive = true;
+            atk1.IsMoving = false;
+            atk1.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            atk1.Position = capAPos;
+            world.Tick(0.5f);
+            float singleGain = world.PointA.AttackerProgress;
+
+            // Reset & test 4 attackers -> diminishing returns (2.5x, not 4.0x!)
+            world.PointA.AttackerProgress = 0f;
+            for (int i = 0; i < 4; i++)
+            {
+                world.Units[i].IsAlive = true;
+                world.Units[i].IsMoving = false;
+                world.Units[i].CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+                world.Units[i].Position = capAPos + new SimVec3(i * 0.5f, 0f, 0f);
+            }
+            world.Tick(0.5f);
+            float quadGain = world.PointA.AttackerProgress;
+            Assert.Less(quadGain, singleGain * 3.0f, "4 attackers must cap with diminishing returns (<3x single rate).");
+            Assert.Greater(quadGain, singleGain * 2.0f, "4 attackers must still cap substantially faster than 1 attacker.");
+
+            // Unoccupied partial progress must decay back toward Defender owner (0%)
+            for (int i = 0; i < 4; i++)
+            {
+                world.Units[i].IsAlive = false;
+            }
+            float beforeDecay = world.PointA.AttackerProgress;
+            world.Tick(1.0f);
+            Assert.Less(world.PointA.AttackerProgress, beforeDecay, "Unoccupied partially capped point must decay toward current owner.");
+        }
+
+        [Test]
+        public void CommanderBarrier_DoesNotTrapOwnFullPushAndCoversRetreat()
+        {
+            var world = new SimWorld(seed: 1313);
+            world.EnableDefenderCoachAI = false;
+
+            var commander = FindUnit(world, TeamSide.Attacker, DesignDirection.Commander);
+            var assault = FindUnit(world, TeamSide.Attacker, DesignDirection.Assault);
+            var bastion = FindUnit(world, TeamSide.Attacker, DesignDirection.Bastion);
+            var defBastion = FindUnit(world, TeamSide.Defender, DesignDirection.Bastion);
+
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                var u = world.Units[i];
+                if (u != commander && u != assault && u != bastion && u != defBastion)
+                {
+                    u.IsAlive = false;
+                    u.RespawnTimer = 999f;
+                }
+            }
+
+            // All attackers healthy and staging at Choke A during FullPush -> Commander must NOT drop BarrierChokeA in front of them
+            world.AttackerCommands.TrySetTempo(TempoLevel.FullPush, world.Config, world.Units);
+            commander.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
+            commander.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeChokeA).Position;
+            assault.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
+            assault.Position = commander.Position + new SimVec3(1f, 0f, 0f);
+            bastion.CurrentNodeId = GreyboxSector01MapFactory.NodeChokeA;
+            bastion.Position = commander.Position + new SimVec3(-1f, 0f, 0f);
+
+            defBastion.CurrentNodeId = GreyboxSector01MapFactory.NodeCaptureA;
+            defBastion.Position = world.Graph.GetNode(GreyboxSector01MapFactory.NodeCaptureA).Position;
+
+            world.RunAiDecisionPass();
+            Assert.IsFalse(world.Graph.GetBarrier(GreyboxSector01MapFactory.BarrierChokeA).IsActive,
+                "Commander must not block Choke A with a barrier during own healthy FullPush.");
+
+            // Now drop Assault energy low and trigger EmergencyRetreat -> Commander should deploy Choke A barrier to shield retreat
+            assault.Energy = 25f;
+            world.AttackerCommands.TrySetTempo(TempoLevel.EmergencyRetreat, world.Config, world.Units);
+            world.RunAiDecisionPass();
+            Assert.IsTrue(world.Graph.GetBarrier(GreyboxSector01MapFactory.BarrierChokeA).IsActive,
+                "Commander should deploy Choke A barrier to cover low-energy allies during EmergencyRetreat.");
+        }
+
+        [Test]
+        public void HeadlessMatchSmokeTest_Full5v5SimulationRunsCleanly()
         {
             var world = new SimWorld(seed: 4242);
             world.EnableAttackerCoachAI = true;
@@ -334,11 +573,12 @@ namespace Valkyrie.Tests.EditMode
             int totalRetreats = 0;
             for (int i = 0; i < world.Units.Count; i++) totalRetreats += world.Units[i].Stats.SuccessfulRetreats;
 
-            Assert.Greater(shots, 50, "4v4 greybox simulation should produce sustained firefights.");
-            Assert.Greater(meleeSlashes, 10, "Melee-capable units should close in and land regular melee slashes (D-004).");
-            Assert.Greater(dodges, 5, "Units under threat should actively jet-dodge (D-004).");
+            Assert.AreEqual(10, world.Units.Count, "Smoke test must run full 5v5 (10 units).");
+            Assert.Greater(shots, 60, "5v5 greybox simulation should produce sustained firefights.");
+            Assert.Greater(meleeSlashes, 12, "Melee-capable units should close in and land regular melee slashes (D-004).");
+            Assert.Greater(dodges, 6, "Units under threat should actively jet-dodge (D-004).");
             Assert.GreaterOrEqual(totalRetreats, 2, "Low-energy units should safely retreat and recover at repair stations (D-004).");
-            Assert.Greater(skills, 5, "AI units should autonomously cast active skills.");
+            Assert.Greater(skills, 6, "AI units should autonomously cast active skills.");
             Assert.GreaterOrEqual(airdrops, 2, "Airdrop system should spawn supplies on schedule.");
             Assert.GreaterOrEqual(barriers, 1, "Commander AI should autonomously deploy energy barriers.");
             for (int i = 0; i < world.Units.Count; i++)
@@ -346,6 +586,16 @@ namespace Valkyrie.Tests.EditMode
                 Assert.IsFalse(float.IsNaN(world.Units[i].Energy), "Unit energy must never become NaN.");
                 Assert.IsFalse(float.IsNaN(world.Units[i].Position.X), "Unit position must never become NaN.");
             }
+        }
+
+        private static UnitState FindUnit(SimWorld world, TeamSide team, DesignDirection direction)
+        {
+            for (int i = 0; i < world.Units.Count; i++)
+            {
+                var u = world.Units[i];
+                if (u.Team == team && u.Spec.Direction == direction) return u;
+            }
+            return null;
         }
 
         private static UnitState MakeUnit(int id, TeamSide team, UnitSpec spec, SimVec3 pos)

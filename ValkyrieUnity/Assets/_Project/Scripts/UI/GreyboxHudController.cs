@@ -17,13 +17,15 @@ namespace Valkyrie.UI
     /// <summary>
     /// Stage 1 "High-Frequency Exposed, Low-Frequency Folded" HUD implementing GDD §7.2:
     /// - Top Center: Point A/B capture progress bars, Attacker Tickets, Clock, Clickable Focus buttons + dynamic Airdrop toggle
-    /// - Bottom Left: 4 collapsible Valkyrie status cards (Keys 1-4 or click pops up 4-stance menu, auto-collapses on pick)
+    /// - Bottom Left: 5 collapsible Valkyrie status cards (Keys 1-5 or click pops up 4-stance menu, auto-collapses on pick)
     /// - Bottom Right: 3 Synergy Policy buttons, 4-step horizontal Tempo bar, Shared Deployment Slots, Pause/0.5x/1x/1.5x/Tab
     /// - Top Right: Compact tactical event feed + Overhead AI Reason Bubbles
     /// - Match Summary overlay on match completion.
     /// </summary>
     public sealed class GreyboxHudController : MonoBehaviour
     {
+        private const int MaxUnitCards = 5;
+
         private GreyboxMatchRunner _runner;
         private Font _font;
 
@@ -40,9 +42,10 @@ namespace Valkyrie.UI
         private Button _btnAirdropPriority;
         private Text _airdropBtnText;
 
-        // Bottom Left: 4 Unit Cards + Popup
+        // Bottom Left: 5 Unit Cards + Popup
         private sealed class CardRefs
         {
+            public GameObject CardRoot;
             public Button CardButton;
             public Image CardBg;
             public Text HeaderText;
@@ -56,7 +59,7 @@ namespace Valkyrie.UI
             public Button RearguardButton;
         }
 
-        private readonly CardRefs[] _cards = new CardRefs[4];
+        private readonly CardRefs[] _cards = new CardRefs[MaxUnitCards];
         private int _expandedCardIndex = -1;
 
         // Bottom Right: Synergy / Tempo / Slots / Time
@@ -206,12 +209,13 @@ namespace Valkyrie.UI
         private void BuildBottomLeftCards(RectTransform root)
         {
             var strip = CreatePanel("UnitCardStrip", root, new Vector2(0f, 0f), new Vector2(0f, 0f),
-                new Vector2(16f, 16f), new Vector2(820f, 136f), new Color(0.06f, 0.08f, 0.11f, 0.78f));
+                new Vector2(16f, 16f), new Vector2(1010f, 136f), new Color(0.06f, 0.08f, 0.11f, 0.78f));
             strip.pivot = new Vector2(0f, 0f);
 
-            float cardW = 192f;
+            float cardW = 190f;
+            float innerW = cardW - 16f;
             float gap = 10f;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < MaxUnitCards; i++)
             {
                 int idx = i;
                 var cardRt = CreatePanel($"Card_{i}", strip, new Vector2(0f, 0f), new Vector2(0f, 0f),
@@ -223,25 +227,26 @@ namespace Valkyrie.UI
 
                 var card = new CardRefs
                 {
+                    CardRoot = cardRt.gameObject,
                     CardButton = cardBtn,
                     CardBg = cardRt.GetComponent<Image>()
                 };
 
-                card.HeaderText = CreateText("Header", cardRt, new Vector2(8f, -6f), new Vector2(176f, 24f), $"[{i + 1}] --", 15, TextAnchor.MiddleLeft);
-                card.BadgeText = CreateText("Badge", cardRt, new Vector2(8f, -28f), new Vector2(176f, 20f), "", 12, TextAnchor.MiddleRight);
+                card.HeaderText = CreateText("Header", cardRt, new Vector2(8f, -6f), new Vector2(innerW, 24f), $"[{i + 1}] --", 15, TextAnchor.MiddleLeft);
+                card.BadgeText = CreateText("Badge", cardRt, new Vector2(8f, -28f), new Vector2(innerW, 20f), "", 12, TextAnchor.MiddleRight);
                 card.BadgeText.color = new Color(1.0f, 0.85f, 0.20f);
 
                 // Energy Bar + Dynamic Caution Tick
-                var eBg = CreatePanel("EnergyBg", cardRt, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(8f, -54f), new Vector2(176f, 16f), new Color(0.06f, 0.08f, 0.10f, 1f));
+                var eBg = CreatePanel("EnergyBg", cardRt, new Vector2(0f, 1f), new Vector2(0f, 1f), new Vector2(8f, -54f), new Vector2(innerW, 16f), new Color(0.06f, 0.08f, 0.10f, 1f));
                 eBg.pivot = new Vector2(0f, 1f);
-                var eFill = CreatePanel("EnergyFill", eBg, new Vector2(0f, 0f), new Vector2(0f, 1f), Vector2.zero, new Vector2(176f, 0f), new Color(0.22f, 0.78f, 1f, 1f));
+                var eFill = CreatePanel("EnergyFill", eBg, new Vector2(0f, 0f), new Vector2(0f, 1f), Vector2.zero, new Vector2(innerW, 0f), new Color(0.22f, 0.78f, 1f, 1f));
                 eFill.pivot = new Vector2(0f, 0.5f);
                 card.EnergyFill = eFill.GetComponent<Image>();
 
                 var tick = CreatePanel("CautionTick", eBg, new Vector2(0f, 0.5f), new Vector2(0f, 0.5f), new Vector2(52f, 0f), new Vector2(3f, 22f), new Color(1f, 0.88f, 0.12f, 1f));
                 card.CautionTick = tick;
 
-                card.StanceText = CreateText("StanceText", cardRt, new Vector2(8f, -78f), new Vector2(176f, 34f), "指令: 正面任务", 13, TextAnchor.UpperLeft);
+                card.StanceText = CreateText("StanceText", cardRt, new Vector2(8f, -78f), new Vector2(innerW, 34f), "指令: 正面任务", 13, TextAnchor.UpperLeft);
                 card.StanceText.color = new Color(0.84f, 0.90f, 0.96f);
 
                 // Collapsible 4-choice popup above card (hidden by default per GDD §7.2!)
@@ -324,15 +329,15 @@ namespace Valkyrie.UI
         private void BuildSummaryOverlay(RectTransform root)
         {
             var rt = CreatePanel("MatchSummaryOverlay", root, new Vector2(0.5f, 0.5f), new Vector2(0.5f, 0.5f),
-                Vector2.zero, new Vector2(760f, 440f), new Color(0.06f, 0.08f, 0.12f, 0.95f));
+                Vector2.zero, new Vector2(760f, 500f), new Color(0.06f, 0.08f, 0.12f, 0.95f));
             _summaryPanel = rt.gameObject;
 
             _summaryTitle = CreateText("SummaryTitle", rt, new Vector2(24f, -18f), new Vector2(712f, 36f), "赛后复盘", 24, TextAnchor.MiddleCenter);
             _summaryTitle.color = new Color(1f, 0.86f, 0.25f);
 
-            _summaryBody = CreateText("SummaryBody", rt, new Vector2(28f, -66f), new Vector2(704f, 300f), "", 15, TextAnchor.UpperLeft);
+            _summaryBody = CreateText("SummaryBody", rt, new Vector2(28f, -66f), new Vector2(704f, 360f), "", 15, TextAnchor.UpperLeft);
 
-            CreateButton("BtnPlayAgain", rt, new Vector2(290f, -382f), new Vector2(180f, 40f), "开始下一局", () =>
+            CreateButton("BtnPlayAgain", rt, new Vector2(290f, -442f), new Vector2(180f, 40f), "开始下一局", () =>
             {
                 _summaryPanel.SetActive(false);
                 _runner?.RestartMatch();
@@ -349,7 +354,7 @@ namespace Valkyrie.UI
         private void SetExpandedCard(int index)
         {
             _expandedCardIndex = index;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < MaxUnitCards; i++)
             {
                 if (_cards[i]?.PopupRoot != null)
                 {
@@ -378,6 +383,7 @@ namespace Valkyrie.UI
             else if (kb.digit2Key.wasPressedThisFrame) ToggleCardPopup(1);
             else if (kb.digit3Key.wasPressedThisFrame) ToggleCardPopup(2);
             else if (kb.digit4Key.wasPressedThisFrame) ToggleCardPopup(3);
+            else if (kb.digit5Key.wasPressedThisFrame) ToggleCardPopup(4);
             else if (kb.escapeKey.wasPressedThisFrame) SetExpandedCard(-1);
         }
 
@@ -420,11 +426,17 @@ namespace Valkyrie.UI
         private void RefreshUnitCards()
         {
             var cmd = _runner.PlayerCommands;
-            for (int i = 0; i < 4; i++)
+            for (int i = 0; i < MaxUnitCards; i++)
             {
                 var u = _runner.GetPlayerUnitBySquadIndex(i);
                 var c = _cards[i];
-                if (u == null || c == null) continue;
+                if (c == null) continue;
+                if (u == null)
+                {
+                    if (c.CardRoot != null) c.CardRoot.SetActive(false);
+                    continue;
+                }
+                if (c.CardRoot != null && !c.CardRoot.activeSelf) c.CardRoot.SetActive(true);
 
                 string pers = PersonalityLabel(u.Personality);
                 string status = u.IsAlive ? $"{u.EnergyPercent:F0}%" : $"复活 {u.RespawnTimer:F1}s";
@@ -438,14 +450,15 @@ namespace Valkyrie.UI
                 else c.BadgeText.text = u.CurrentActionLabel;
 
                 // Energy fill & dynamic caution tick
+                const float barW = 174f;
                 float pct = Mathf.Clamp01(u.EnergyPercent / 100f);
-                c.EnergyFill.rectTransform.sizeDelta = new Vector2(176f * pct, 0f);
+                c.EnergyFill.rectTransform.sizeDelta = new Vector2(barW * pct, 0f);
                 c.EnergyFill.color = !u.IsAlive
                     ? new Color(0.35f, 0.35f, 0.38f, 1f)
                     : u.IsBelowCaution
                         ? new Color(1.0f, 0.62f, 0.18f, 1f)
-                        : new Color(0.22f, 0.78f, 1.0f, 1f);
-                c.CautionTick.anchoredPosition = new Vector2(176f * Mathf.Clamp01(u.EffectiveCautionThreshold / 100f), 0f);
+                        : new Color(0.22f, 0.78f, 1f, 1f);
+                c.CautionTick.anchoredPosition = new Vector2(barW * Mathf.Clamp01(u.EffectiveCautionThreshold / 100f), 0f);
 
                 var activeStance = u.GetActiveStanceSpec();
                 string cdTxt = u.StanceSwitchCooldown > 0.1f ? $" (CD {u.StanceSwitchCooldown:F1}s)" : "";

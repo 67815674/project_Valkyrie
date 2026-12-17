@@ -25,12 +25,12 @@ namespace Valkyrie.UnityBridge.Bootstrap
 
         [Header("GDD §8.2 & D-004 MVP Tuning Overrides")]
         [Range(0.4f, 2.0f)] public float GlobalDamageScale = 1.0f;
-        [Range(0.3f, 1.5f)] public float RangedDamageScale = 0.72f;
-        [Range(0.5f, 2.0f)] public float MeleeDamageScale = 1.05f;
+        [Range(0.3f, 1.5f)] public float RangedDamageScale = 0.86f;
+        [Range(0.5f, 2.0f)] public float MeleeDamageScale = 0.92f;
         [Range(8f, 45f)] public float RepairEnergyPerSec = 26f;
         [Range(8f, 30f)] public float FullPushDurationSec = 18f;
         [Range(6f, 24f)] public float DeploymentSlotRegenSec = 12f;
-        [Range(10, 40)] public int AttackerStartingTickets = 24;
+        [Range(12, 50)] public int AttackerStartingTickets = 30;
 
         public SimWorld World { get; private set; }
         public GreyboxArenaRuntime Arena { get; private set; }

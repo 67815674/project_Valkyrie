@@ -10,14 +10,14 @@ namespace Valkyrie.Simulation.Core
         public float FixedStepSeconds = 0.05f;
         public float AiDecisionInterval = 0.35f;
 
-        // Match & Sector rules (GDD §2.1 & §8.1)
-        public int AttackerStartingTickets = 24;
+        // Match & Sector rules (GDD §2.1 & §8.1, scaled to 5v5 per D-005)
+        public int AttackerStartingTickets = 30;
         public int TicketLossPerAttackerEjection = 1;
         public float MatchDurationSeconds = 300f;
-        public float AttackerRespawnSeconds = 8f;
-        public float DefenderRespawnSeconds = 11f;
-        public float CaptureRatePerUnit = 4.5f;      // % per second (~22s solo cap, ~11s 2-unit cap; 3-5 min match pacing)
-        public float CaptureDecayRate = 2.0f;
+        public float AttackerRespawnSeconds = 7.5f;
+        public float DefenderRespawnSeconds = 17.5f;
+        public float CaptureRatePerUnit = 6.2f;      // % per second (scaled by diminishing-return stack factor)
+        public float CaptureDecayRate = 0.6f;        // % per second decay toward owner when unoccupied
 
         // Single Energy Bar rules (GDD §3.1 & D-004)
         public float MaxEnergy = 100f;
@@ -27,8 +27,8 @@ namespace Valkyrie.Simulation.Core
         public float SprintBoostEnergyPerSec = 1.6f;
         public float PassiveOutOfCombatRegen = 1.8f;
 
-        // Evasion & Retreat survivability (D-004)
-        public float JetDodgeCooldown = 3.2f;
+        // Evasion & Retreat survivability (D-004 & D-005)
+        public float JetDodgeCooldown = 4.2f;
         public float JetDodgeDuration = 0.65f;
         public float JetDodgeEvasionBonus = 0.58f;   // Active thruster sidestep cuts incoming ranged hits sharply
         public float JetDodgeEnergyCost = 2.0f;
@@ -59,10 +59,12 @@ namespace Valkyrie.Simulation.Core
         public float AirdropEmpSilenceDuration = 3.5f;
         public float AirdropDroneDuration = 12f;
 
-        // Spatial combat formula & AI hysteresis (GDD §6.1 - §6.2 & D-004)
+        // Spatial combat formula & AI hysteresis (GDD §6.1 - §6.2, D-004 & D-005)
         public float GlobalDamageScale = 1.0f;
-        public float RangedDamageScale = 0.72f;      // Keep ranged TTK healthy so melee & tactics shine
-        public float MeleeDamageScale = 1.05f;       // Reward closing into melee range
+        public float RangedDamageScale = 0.86f;      // Empower Bastion choke suppression & Support anti-armor sniping
+        public float MeleeDamageScale = 0.92f;       // Keep melee threatening without doubling ranged DPS
+        public float MovingFirePenaltyForHeavy = 0.80f;
+        public float ProtectCoreMitigationScale = 0.90f;
         public float HighGroundDamageBonus = 1.16f;
         public float LowToHighDamagePenalty = 0.88f;
         public float RearFlankDamageBonus = 1.24f;

@@ -87,7 +87,7 @@ namespace Valkyrie.Simulation.AI
             {
                 if (directive.AllowHighCostSkills)
                 {
-                    ConsiderSkillCandidates(unit, directive, teamCmd, graph, allUnits, config, now, Consider, retreatCoverBonus: 55f);
+                    ConsiderSkillCandidates(unit, directive, teamCmd, graph, allUnits, config, now, Consider, retreatCoverBonus: 145f);
                 }
 
                 var repairNode = graph.FindNodeByType(NodeType.RepairStation, unit.Team);
@@ -155,9 +155,10 @@ namespace Valkyrie.Simulation.AI
                 }
             }
 
-            // 4. Active Threat Avoidance & Lateral Jet-Dodge (D-004: avoid taking lethal focus fire for an objective!)
+            // 4. Active Threat Avoidance, Lateral Jet-Dodge & Backline Kiting (D-004 & D-005)
             UnitState closestEnemy = FindNearestAliveEnemy(unit, allUnits, out float closestEnemyDist);
-            bool rangedKitingThreat = !unit.Spec.PrefersMeleeEngagement && closestEnemy != null && closestEnemyDist < 9.5f;
+            bool threatCanReachElev = closestEnemy != null && (Math.Abs(closestEnemy.Position.Y - unit.Position.Y) <= 2.2f || closestEnemy.Spec.CanLeapHighGround);
+            bool rangedKitingThreat = !unit.Spec.PrefersMeleeEngagement && closestEnemy != null && threatCanReachElev && closestEnemyDist < 9.5f;
             bool underFocusFire = unit.RecentDamageTaken >= 10f || unit.IncomingAttackersCount >= 2;
             bool canDodgeNow = unit.DodgeCooldown <= 0f && !unit.IsSieged && !unit.IsLeaping && unit.Energy > config.JetDodgeEnergyCost + 8f;
 
@@ -168,6 +169,11 @@ namespace Valkyrie.Simulation.AI
                 if (unit.Personality == PersonalityTag.Cautious) evadeScore += 14f;
                 if (unit.ActiveStance == StanceSlot.ConserveEnergy) evadeScore += 14f;
                 if (unit.EnergyPercent < 55f) evadeScore += 18f;
+                // Do not let lateral evade override an active low-energy retreat (retreat triggers its own disengage dodge)
+                if (unit.WasRetreatingToRepair || unit.EnergyPercent < directive.EffectiveCautionThreshold)
+                {
+                    evadeScore -= 45f;
+                }
 
                 int safeFallbackNode = rangedKitingThreat
                     ? PickSaferKiteNode(unit, closestEnemy, graph, allUnits)
@@ -182,6 +188,23 @@ namespace Valkyrie.Simulation.AI
                     Label = rangedKitingThreat ? "拉扯规避贴脸" : "侧向喷射闪避",
                     ReasonBubble = rangedKitingThreat ? "规避近战拉扯！" : "侧向喷射规避！"
                 });
+            }
+            else if (!unit.Spec.PrefersMeleeEngagement && closestEnemy != null && threatCanReachElev && closestEnemyDist < 8.5f
+                     && unit.Spec.OptimalRange >= 24f && !unit.IsSieged && !canDodgeNow)
+            {
+                int kiteNode = PickSaferKiteNode(unit, closestEnemy, graph, allUnits);
+                if (kiteNode != unit.CurrentNodeId)
+                {
+                    float kiteScore = 96f + (unit.Spec.ArmorMitigation < 0.15f ? 14f : 0f) + (unit.EnergyPercent < 55f ? 12f : 0f);
+                    Consider(new UtilityDecision
+                    {
+                        Kind = ActionKind.MoveToNode,
+                        TargetNodeId = kiteNode,
+                        TargetUnitId = closestEnemy.UnitId,
+                        Score = kiteScore,
+                        Label = "拉扯脱离近战"
+                    });
+                }
             }
 
             // 5. Pursue Airdrop if Warning or Available (reduced when under threat or low energy)
@@ -223,8 +246,8 @@ namespace Valkyrie.Simulation.AI
                 }
             }
 
-            // 7. Ranged Engagement (Hold & Engage with active combat micro-strafe)
-            UnitState bestTarget = SelectBestEnemyTarget(unit, directive, teamCmd, graph, allUnits, out float bestTargetScore, out bool triggeredAggressiveChase, rng);
+            // 7. Ranged Engagement or Hold Objective / Position (D-005: prevent wandering off uncontested points)
+            UnitState bestTarget = SelectBestEnemyTarget(unit, directive, teamCmd, graph, allUnits, config, out float bestTargetScore, out bool triggeredAggressiveChase, rng);
             if (bestTarget != null)
             {
                 Consider(new UtilityDecision
@@ -235,6 +258,37 @@ namespace Valkyrie.Simulation.AI
                     Score = bestTargetScore,
                     Label = $"交火:{bestTarget.Spec.DisplayName}",
                     ReasonBubble = triggeredAggressiveChase ? "好战强追残能！" : null
+                });
+            }
+            else
+            {
+                var curNode = graph.GetNode(unit.CurrentNodeId);
+                float holdScore = 24f;
+                string holdLabel = "原地警戒";
+                if (unit.CurrentNodeId == directive.PreferredObjectiveNodeId)
+                {
+                    holdScore = (directive.ForceCrossChokePush ? 78f : 66f) + stance.CapturePointBias;
+                    if (directive.HoldOutsideChoke) holdScore -= 36f;
+                    holdLabel = "占领/驻守据点";
+                }
+                else if (directive.HoldOutsideChoke && curNode != null && curNode.Type == NodeType.Choke)
+                {
+                    holdScore = 66f;
+                    holdLabel = "咽喉卡位警戒";
+                }
+                else if (curNode != null && curNode.Type == NodeType.HighGround && (stance.HighGroundBias > 0f || unit.Spec.OptimalRange >= 32f))
+                {
+                    holdScore = 52f + stance.HighGroundBias * 0.6f;
+                    holdLabel = "高台警戒";
+                }
+
+                Consider(new UtilityDecision
+                {
+                    Kind = ActionKind.HoldAndEngage,
+                    TargetNodeId = unit.CurrentNodeId,
+                    TargetUnitId = -1,
+                    Score = holdScore,
+                    Label = holdLabel
                 });
             }
 
@@ -297,6 +351,17 @@ namespace Valkyrie.Simulation.AI
                 // Check elevation reachability
                 if (Math.Abs(enemy.Position.Y - unit.Position.Y) > 2.2f && !unit.Spec.CanLeapHighGround) continue;
 
+                // Ensure unblocked direct path or reasonable detour (never walk through active barriers)
+                bool directUnblocked = graph.HasDirectUnblockedPath(unit.CurrentNodeId, enemy.CurrentNodeId, unit.Spec.CanLeapHighGround);
+                if (!directUnblocked)
+                {
+                    if (!graph.TryGetNextStep(unit.CurrentNodeId, enemy.CurrentNodeId, unit.Spec.CanLeapHighGround, out _, out _, out float pathDist)
+                        || pathDist > maxChaseDist + 4f)
+                    {
+                        continue;
+                    }
+                }
+
                 float score = unit.Spec.PrefersMeleeEngagement ? 84f : 56f;
                 score += stance.MeleeBias;
                 score -= dist * 1.15f;
@@ -310,6 +375,17 @@ namespace Valkyrie.Simulation.AI
                 if (unit.Spec.MeleeDisruptDuration > 0f && enemy.Spec.OptimalRange >= 25f) score += 26f;
                 if (enemy.Spec.ArmorMitigation >= 0.35f && unit.Spec.MeleeArmorPen < 0.40f) score -= 24f; // Don't recklessly melee sieged Bastion!
                 if (enemy.EnergyPercent < 50f) score += 14f;
+
+                // Peel for fragile/low-energy allies under threat
+                if (stance.ProtectAllyBias > 15f && IsEnemyNearFragileAlly(unit, enemy, allUnits, 11f))
+                {
+                    score += 26f;
+                }
+
+                // Soft team focus-fire cohesion
+                int alliesTargeting = CountAlliesTargetingEnemy(unit, enemy.UnitId, allUnits);
+                if (alliesTargeting >= 2) score += 16f;
+                else if (alliesTargeting == 1) score += 10f;
 
                 if (directive.IsInSynergyOverrideWindow && enemy.UnitId == directive.SynergyOverrideTargetUnitId)
                 {
@@ -342,6 +418,7 @@ namespace Valkyrie.Simulation.AI
             TeamCommandState teamCmd,
             TacticalGraph graph,
             IReadOnlyList<UnitState> allUnits,
+            SimBalanceConfig config,
             out float bestScore,
             out bool triggeredAggressiveChase,
             DeterministicRng rng)
@@ -368,8 +445,17 @@ namespace Valkyrie.Simulation.AI
                 if (unit.Spec.ArmorPenetration >= 0.6f && enemy.Spec.ArmorMitigation >= 0.3f) score += 20f;
                 if (unit.Spec.TrackingAccuracy >= 0.8f && enemy.Spec.MobilityEvasion >= 0.3f) score += 16f;
                 if (stance.FlankBacklineBias > 15f && enemy.Spec.ArmorMitigation < 0.12f) score += 18f;
-                if (stance.ProtectAllyBias > 15f && enemy.Spec.MobilityEvasion >= 0.3f) score += 16f;
+                if (stance.ProtectAllyBias > 15f)
+                {
+                    if (enemy.Spec.MobilityEvasion >= 0.3f) score += 16f;
+                    if (IsEnemyNearFragileAlly(unit, enemy, allUnits, 11f)) score += 26f;
+                }
                 if (enemy.ArmorBreakMarkTimer > 0f) score += 15f;
+
+                // Soft focus-fire cohesion
+                int alliesTargeting = CountAlliesTargetingEnemy(unit, enemy.UnitId, allUnits);
+                if (alliesTargeting >= 2) score += 18f;
+                else if (alliesTargeting == 1) score += 10f;
 
                 if (directive.IsInSynergyOverrideWindow && enemy.UnitId == directive.SynergyOverrideTargetUnitId)
                 {
@@ -380,7 +466,7 @@ namespace Valkyrie.Simulation.AI
                 if (unit.Personality == PersonalityTag.Aggressive && enemy.EnergyPercent < 30f && unit.EnergyPercent > 28f)
                 {
                     score += 18f;
-                    if (unit.IsBelowCaution && rng.NextFloat01() < 0.22f)
+                    if (unit.IsBelowCaution && rng.NextFloat01() < config.AggressiveChaseChance)
                     {
                         score += 22f;
                         chase = true;
@@ -439,7 +525,8 @@ namespace Valkyrie.Simulation.AI
                 {
                     case SkillKind.AssaultBurstDash:
                     {
-                        var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range, preferHighEvasion: true);
+                        var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range,
+                            preferHighEvasion: true, excludeRepairStation: true, requireReachableElevation: true);
                         if (target != null)
                         {
                             float score = 88f + stance.BurstAggressionBias + stance.MeleeBias * 0.4f + syncAdjust;
@@ -462,7 +549,8 @@ namespace Valkyrie.Simulation.AI
 
                     case SkillKind.SkirmisherDisruptLeap:
                     {
-                        var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range, preferLowArmor: true);
+                        var target = FindClosestVisibleEnemy(unit, graph, allUnits, skill.Range,
+                            preferLowArmor: true, excludeRepairStation: true, requireReachableElevation: true);
                         if (target != null)
                         {
                             float score = 86f + stance.FlankBacklineBias * 0.5f + stance.MeleeBias * 0.4f + syncAdjust;
@@ -586,6 +674,27 @@ namespace Valkyrie.Simulation.AI
             var stance = unit.GetActiveStanceSpec();
             int objectiveId = directive.PreferredObjectiveNodeId;
 
+            int aliveReadyAllies = 0;
+            int aliveEnemies = 0;
+            for (int i = 0; i < allUnits.Count; i++)
+            {
+                var u = allUnits[i];
+                if (!u.IsAlive) continue;
+                if (u.Team == unit.Team)
+                {
+                    if (!u.WasRetreatingToRepair) aliveReadyAllies++;
+                }
+                else
+                {
+                    aliveEnemies++;
+                }
+            }
+
+            bool shouldAvoidStaggerPush = teamCmd.Tempo == TempoLevel.NormalSkirmish
+                && !directive.IsOperatingIndependently
+                && aliveReadyAllies <= 2
+                && aliveEnemies >= 4;
+
             for (int i = 0; i < graph.Nodes.Count; i++)
             {
                 var node = graph.Nodes[i];
@@ -608,15 +717,44 @@ namespace Valkyrie.Simulation.AI
                 if (node.NodeId == objectiveId)
                 {
                     score += directive.ForceCrossChokePush ? 56f : 34f;
+                    if (node.Type == NodeType.CaptureA || node.Type == NodeType.CaptureB)
+                    {
+                        score += stance.CapturePointBias;
+                    }
                     if (directive.HoldOutsideChoke) score -= 36f;
                 }
 
-                if (directive.HoldOutsideChoke && node.Type == NodeType.Choke)
+                bool alignsWithFocusChoke = node.Type == NodeType.Choke && (
+                    (objectiveId == GreyboxSector01MapFactory.NodeCaptureA && node.NodeId == GreyboxSector01MapFactory.NodeChokeA)
+                    || (objectiveId == GreyboxSector01MapFactory.NodeCaptureB && node.NodeId == GreyboxSector01MapFactory.NodeChokeB)
+                    || node.NodeId == GreyboxSector01MapFactory.NodeMidBuffer);
+
+                if (directive.HoldOutsideChoke && alignsWithFocusChoke)
                 {
-                    bool alignsWithFocus = (objectiveId == GreyboxSector01MapFactory.NodeCaptureA && node.NodeId == GreyboxSector01MapFactory.NodeChokeA)
-                        || (objectiveId == GreyboxSector01MapFactory.NodeCaptureB && node.NodeId == GreyboxSector01MapFactory.NodeChokeB)
-                        || node.NodeId == GreyboxSector01MapFactory.NodeMidBuffer;
-                    if (alignsWithFocus) score += 44f;
+                    score += 44f;
+                }
+
+                // Anti-stagger wave regrouping: avoid solo feeding into a full enemy team (D-005)
+                if (shouldAvoidStaggerPush)
+                {
+                    if ((node.Type == NodeType.CaptureA || node.Type == NodeType.CaptureB) && enemiesAtNode > 0)
+                    {
+                        score -= 30f;
+                    }
+                    if (alignsWithFocusChoke)
+                    {
+                        score += 26f;
+                    }
+                }
+
+                // Commander midline positioning preference (stay near teammates, avoid solo frontlining)
+                if (unit.Spec.Direction == DesignDirection.Commander && !directive.ForceCrossChokePush)
+                {
+                    if (alliesAtNode >= 1) score += 18f;
+                    if ((node.Type == NodeType.CaptureA || node.Type == NodeType.CaptureB) && enemiesAtNode > alliesAtNode)
+                    {
+                        score -= 22f;
+                    }
                 }
 
                 if (teamCmd.Synergy == SynergyPolicy.AmbushPocket && !directive.ForceCrossChokePush && !directive.IsOperatingIndependently)
@@ -715,6 +853,33 @@ namespace Valkyrie.Simulation.AI
             return best;
         }
 
+        private static bool IsEnemyNearFragileAlly(UnitState self, UnitState enemy, IReadOnlyList<UnitState> allUnits, float radius)
+        {
+            for (int i = 0; i < allUnits.Count; i++)
+            {
+                var a = allUnits[i];
+                if (!a.IsAlive || a.Team != self.Team || a.UnitId == self.UnitId) continue;
+                bool isFragile = a.Spec.OptimalRange >= 25f || a.Spec.Direction == DesignDirection.Commander || a.EnergyPercent < 45f;
+                if (isFragile && SimVec3.Distance(a.Position, enemy.Position) <= radius)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private static int CountAlliesTargetingEnemy(UnitState self, int enemyUnitId, IReadOnlyList<UnitState> allUnits)
+        {
+            int c = 0;
+            for (int i = 0; i < allUnits.Count; i++)
+            {
+                var a = allUnits[i];
+                if (!a.IsAlive || a.Team != self.Team || a.UnitId == self.UnitId) continue;
+                if (a.CurrentTargetUnitId == enemyUnitId || a.MeleeTargetUnitId == enemyUnitId) c++;
+            }
+            return c;
+        }
+
         private static int CountEnemiesNearPoint(TeamSide myTeam, SimVec3 center, IReadOnlyList<UnitState> allUnits, float radius)
         {
             int c = 0;
@@ -745,7 +910,9 @@ namespace Valkyrie.Simulation.AI
             float maxRange,
             bool preferHighEvasion = false,
             bool preferLowArmor = false,
-            bool preferHighArmor = false)
+            bool preferHighArmor = false,
+            bool excludeRepairStation = false,
+            bool requireReachableElevation = false)
         {
             UnitState best = null;
             float bestPriority = float.NegativeInfinity;
@@ -754,6 +921,16 @@ namespace Valkyrie.Simulation.AI
             {
                 var e = allUnits[i];
                 if (!e.IsAlive || e.Team == unit.Team) continue;
+                if (excludeRepairStation)
+                {
+                    var node = graph.GetNode(e.CurrentNodeId);
+                    if (node != null && node.Type == NodeType.RepairStation) continue;
+                }
+                if (requireReachableElevation && Math.Abs(e.Position.Y - unit.Position.Y) > 2.2f && !unit.Spec.CanLeapHighGround)
+                {
+                    continue;
+                }
+
                 float dist = SimVec3.Distance(unit.Position, e.Position);
                 if (dist > maxRange) continue;
                 if (!graph.HasLineOfSight(unit.CurrentNodeId, e.CurrentNodeId)) continue;
@@ -797,7 +974,7 @@ namespace Valkyrie.Simulation.AI
             for (int i = 0; i < allUnits.Count; i++)
             {
                 var a = allUnits[i];
-                if (a.IsAlive && a.Team == unit.Team && a.EnergyPercent < 42f)
+                if (a.IsAlive && a.Team == unit.Team && a.EnergyPercent < 45f)
                 {
                     anyLowAlly = true;
                     break;
@@ -811,22 +988,63 @@ namespace Valkyrie.Simulation.AI
                 float dist = SimVec3.Distance(unit.Position, b.Center);
                 if (dist > 38f) continue;
 
-                int enemiesNear = 0;
+                int alliesAtA = 0, enemiesAtA = 0, lowAlliesAtA = 0;
+                int alliesAtB = 0, enemiesAtB = 0, lowAlliesAtB = 0;
+
                 for (int u = 0; u < allUnits.Count; u++)
                 {
-                    var e = allUnits[u];
-                    if (e.IsAlive && e.Team != unit.Team && (e.CurrentNodeId == b.NodeA || e.CurrentNodeId == b.NodeB))
+                    var other = allUnits[u];
+                    if (!other.IsAlive) continue;
+                    bool onA = other.CurrentNodeId == b.NodeA;
+                    bool onB = other.CurrentNodeId == b.NodeB;
+                    if (!onA && !onB) continue;
+
+                    if (other.Team == unit.Team)
                     {
-                        enemiesNear++;
+                        if (onA) { alliesAtA++; if (other.EnergyPercent < 45f) lowAlliesAtA++; }
+                        if (onB) { alliesAtB++; if (other.EnergyPercent < 45f) lowAlliesAtB++; }
+                    }
+                    else
+                    {
+                        if (onA) enemiesAtA++;
+                        if (onB) enemiesAtB++;
                     }
                 }
 
+                int alliesAtOrigin = unit.Team == TeamSide.Attacker ? alliesAtA : alliesAtB;
+                int enemiesAtOrigin = unit.Team == TeamSide.Attacker ? enemiesAtA : enemiesAtB;
+                int enemiesAtOther = unit.Team == TeamSide.Attacker ? enemiesAtB : enemiesAtA;
+                int lowAlliesBehind = unit.Team == TeamSide.Attacker ? lowAlliesAtA : lowAlliesAtB;
+                int lowAlliesAhead = unit.Team == TeamSide.Attacker ? lowAlliesAtB : lowAlliesAtA;
+
+                // Never wall off our own active FullPush / staging offensive wave (D-005)
+                if (alliesAtOrigin >= 2 && teamCmd.Tempo == TempoLevel.FullPush && !anyLowAlly) continue;
+                if (unit.Team == TeamSide.Attacker && alliesAtOrigin >= 2 && enemiesAtOrigin == 0 && enemiesAtOther >= 1 && !anyLowAlly) continue;
+                if (lowAlliesAhead > 0 && enemiesAtOrigin == 0) continue;
+
+                int enemiesNear = enemiesAtA + enemiesAtB;
                 if (enemiesNear == 0 && !anyLowAlly && teamCmd.Tempo != TempoLevel.EmergencyRetreat) continue;
 
-                float s = 20f + enemiesNear * 18f - dist * 0.3f;
-                if (teamCmd.Tempo == TempoLevel.EmergencyRetreat || anyLowAlly)
+                float s = 18f + enemiesNear * 12f - dist * 0.28f;
+
+                // Strong reward when barrier separates enemies from allies
+                if ((enemiesAtA > 0 && alliesAtB > 0) || (enemiesAtB > 0 && alliesAtA > 0))
+                {
+                    s += 26f;
+                }
+
+                // Cut off active flank routes
+                bool isFlankBarrier = b.BarrierId == GreyboxSector01MapFactory.BarrierFlankWest
+                    || b.BarrierId == GreyboxSector01MapFactory.BarrierFlankEast;
+                if (isFlankBarrier && enemiesAtA > 0)
                 {
                     s += 24f;
+                    reason = "封锁侧翼绕后路线！";
+                }
+
+                if (teamCmd.Tempo == TempoLevel.EmergencyRetreat || lowAlliesBehind > 0 || (anyLowAlly && enemiesAtOther > 0))
+                {
+                    s += 28f;
                     reason = "放墙掩护残能撤退！";
                 }
                 else if (teamCmd.Synergy == SynergyPolicy.AmbushPocket)
@@ -891,7 +1109,7 @@ namespace Valkyrie.Simulation.AI
     }
 
     /// <summary>
-    /// Autonomous AI Coach controlling the opponent team through the exact same TeamCommandState API as the player.
+    /// Autonomous AI Coach controlling a 5v5 (or custom-sized) team through the exact same TeamCommandState API as the player.
     /// </summary>
     public sealed class OpponentCoachAI
     {
@@ -902,7 +1120,9 @@ namespace Valkyrie.Simulation.AI
             TeamCommandState cmd,
             IReadOnlyList<UnitState> allUnits,
             AirdropState airdrop,
+            TeamSide pointAOwner,
             float pointAProgress,
+            TeamSide pointBOwner,
             float pointBProgress,
             SimBalanceConfig config)
         {
@@ -910,21 +1130,29 @@ namespace Valkyrie.Simulation.AI
             if (_thinkTimer > 0f) return;
             _thinkTimer = 3.5f;
 
+            int totalAllies = 0;
             int aliveAllies = 0;
             float avgEnergy = 0f;
             int enemiesAtA = 0;
             int enemiesAtB = 0;
+            int alliesAtA = 0;
+            int alliesAtB = 0;
 
             for (int i = 0; i < allUnits.Count; i++)
             {
                 var u = allUnits[i];
-                if (!u.IsAlive) continue;
                 if (u.Team == cmd.Team)
                 {
-                    aliveAllies++;
-                    avgEnergy += u.EnergyPercent;
+                    totalAllies++;
+                    if (u.IsAlive)
+                    {
+                        aliveAllies++;
+                        avgEnergy += u.EnergyPercent;
+                        if (u.CurrentNodeId == GreyboxSector01MapFactory.NodeCaptureA || u.CurrentNodeId == GreyboxSector01MapFactory.NodeChokeA) alliesAtA++;
+                        if (u.CurrentNodeId == GreyboxSector01MapFactory.NodeCaptureB || u.CurrentNodeId == GreyboxSector01MapFactory.NodeChokeB) alliesAtB++;
+                    }
                 }
-                else
+                else if (u.IsAlive)
                 {
                     if (u.CurrentNodeId == GreyboxSector01MapFactory.NodeCaptureA || u.CurrentNodeId == GreyboxSector01MapFactory.NodeChokeA) enemiesAtA++;
                     if (u.CurrentNodeId == GreyboxSector01MapFactory.NodeCaptureB || u.CurrentNodeId == GreyboxSector01MapFactory.NodeChokeB) enemiesAtB++;
@@ -933,28 +1161,71 @@ namespace Valkyrie.Simulation.AI
 
             if (aliveAllies > 0) avgEnergy /= aliveAllies;
 
-            if (airdrop.IsWarningOrAvailable && aliveAllies >= 3 && avgEnergy > 50f)
+            // 1. Strategic Focus (Airdrop vs Point A / Point B / SplitPush)
+            if (airdrop.IsWarningOrAvailable && aliveAllies >= Math.Max(3, totalAllies - 2) && avgEnergy > 48f)
             {
                 cmd.TrySetAirdropPriority(true, true);
             }
-            else if (enemiesAtA > enemiesAtB || pointAProgress > pointBProgress + 20f)
+            else if (cmd.Team == TeamSide.Attacker)
             {
-                cmd.TrySetFocus(StrategicFocus.FocusA);
-            }
-            else if (enemiesAtB > enemiesAtA || pointBProgress > pointAProgress + 20f)
-            {
-                cmd.TrySetFocus(StrategicFocus.FocusB);
+                if (pointAOwner == TeamSide.Attacker && pointBOwner != TeamSide.Attacker)
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusB);
+                }
+                else if (pointBOwner == TeamSide.Attacker && pointAOwner != TeamSide.Attacker)
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusA);
+                }
+                else if (pointAProgress > pointBProgress + 12f)
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusA);
+                }
+                else if (pointBProgress > pointAProgress + 12f)
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusB);
+                }
+                else if (enemiesAtA >= enemiesAtB + 2)
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusB);
+                }
+                else if (enemiesAtB >= enemiesAtA + 2)
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusA);
+                }
+                else
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusA);
+                }
             }
             else
             {
-                cmd.TrySetFocus(StrategicFocus.SplitPush);
+                if (pointAProgress > pointBProgress + 15f || (enemiesAtA > enemiesAtB + 1 && pointBProgress < 25f))
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusA);
+                }
+                else if (pointBProgress > pointAProgress + 15f || (enemiesAtB > enemiesAtA + 1 && pointAProgress < 25f))
+                {
+                    cmd.TrySetFocus(StrategicFocus.FocusB);
+                }
+                else if (enemiesAtA >= 1 && enemiesAtB >= 1)
+                {
+                    cmd.TrySetFocus(StrategicFocus.SplitPush);
+                }
+                else
+                {
+                    cmd.TrySetFocus(StrategicFocus.SplitPush);
+                }
             }
 
-            if (aliveAllies <= 2 && avgEnergy < 45f && cmd.DeploymentSlots >= 1f)
+            // 2. Tempo & Synergy management scaled to 5v5
+            int criticalAliveFloor = Math.Max(2, totalAllies / 2);
+            float pushEnergyReq = cmd.Team == TeamSide.Attacker ? 68f : 74f;
+            float pushSlotReq = cmd.Team == TeamSide.Attacker ? 1.5f : 2.0f;
+            if (aliveAllies <= criticalAliveFloor && avgEnergy < 45f && cmd.DeploymentSlots >= 1f)
             {
                 cmd.TrySetTempo(TempoLevel.EmergencyRetreat, config, allUnits);
             }
-            else if (aliveAllies == 4 && avgEnergy > 76f && cmd.DeploymentSlots >= 2f)
+            else if (aliveAllies >= Math.Max(3, totalAllies - 1) && avgEnergy > pushEnergyReq && cmd.DeploymentSlots >= pushSlotReq)
             {
                 cmd.TrySetSynergy(SynergyPolicy.SyncBurst, config);
                 cmd.TrySetTempo(TempoLevel.FullPush, config, allUnits);
@@ -966,6 +1237,17 @@ namespace Valkyrie.Simulation.AI
             else if (cmd.Tempo == TempoLevel.ProbeRegroup && avgEnergy > 70f)
             {
                 cmd.TrySetTempo(TempoLevel.NormalSkirmish, config, allUnits);
+            }
+            else if (cmd.Team == TeamSide.Defender && cmd.Tempo == TempoLevel.NormalSkirmish)
+            {
+                if (pointAProgress < 25f && pointBProgress < 25f)
+                {
+                    cmd.TrySetSynergy(SynergyPolicy.AmbushPocket, config);
+                }
+                else if (pointAProgress >= 25f || pointBProgress >= 25f)
+                {
+                    cmd.TrySetSynergy(SynergyPolicy.ProtectCore, config);
+                }
             }
         }
     }
